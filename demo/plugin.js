@@ -37,8 +37,10 @@
  *
  * ------------------------------------------------------- what is missing
  *
- * **Nothing audio**: Stencil has no audio path. **No clock**: the plugin reads
- * no time (SetTimeSupported false), so the page's clock only moves the clip.
+ * **Nothing audio**: Stencil has no audio path. **No clock**: since 0.1.1 the
+ * plugin reads the host's time only to tell a repeat draw of one instant from a
+ * new frame (SetTimeSupported true); nothing in its picture moves with time, and
+ * a page draws each frame once, so the page's clock only moves the clip.
  * **The About block is absent**, as on every page in this suite. **Layers is a
  * dropdown**: it is FF_TYPE_INTEGER in the plugin and the kit has no integer
  * control. The Perturb test hooks are at rest (0), as the shipped plugin has
@@ -1021,7 +1023,7 @@ const demo = mountDemo({
     'Last frame’s bridges are the plugin’s only state across frames. They are kept here too, in 0..1 of the lattice so a resize carries them, and forgotten when the page reloads.',
     'Layers is an FF_TYPE_INTEGER in the plugin. The kit has no integer control, so it is a dropdown of every value in the plugin’s range, 1 to 4.',
     'The plugin’s Perturb test hooks (negative controls for its harness) are not ported: none of them is part of what the plugin does in a host.',
-    'There is no audio caveat and no clock caveat on this page: Stencil has no audio path and reads no time, so the drips are static and only the clip moves.',
+    'There is no audio caveat and no clock caveat on this page: Stencil has no audio path, and it reads the host’s time only to tell a repeat draw of one instant from a new frame, so the drips are static and only the clip moves.',
     'The plugin’s proof — no island floats in the painted output, every bridge the brute-force shortest, bridges the stated width and 4-connected, the halo the cone’s exact chord fraction, bridges that translate with the picture — is an offline harness in the repository. Nothing on this page measures anything; the line under the canvas reports what the ported cutter did.',
   ],
 

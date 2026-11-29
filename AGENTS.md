@@ -645,9 +645,8 @@ once, which may differ in the last bit), Palette.cpp's `Ink` and Spray.cpp. The 
 sequence in `plugin.js` is `Stencil::ProcessOpenGL`'s as of v0.1.0. Not ported: the
 `Perturb` hooks; nor v0.1.1's repeat guard and kept cut, so the page cuts on every frame it
 draws; nor the Arena presets (Resolume's menu, not a control; the page keeps its own). The
-page's notes still say the plugin "reads no time", and a comment at the top of `plugin.js`
-says `SetTimeSupported false`: true of v0.1.0, and since v0.1.1 it reads the host's time
-only to tell a repeat.
+page's notes and the comment at the top of `plugin.js` say the plugin reads the host's time
+only to tell a repeat draw from a new frame (since v0.1.1; v0.1.0 read none).
 
 **What was measured, once, on this M4 Max (2026-09-25).**
 - **The cutter port against the C++, exact.** A scratch driver linked `Bridge.cpp` and node
