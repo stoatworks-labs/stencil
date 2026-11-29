@@ -36,7 +36,11 @@
 namespace stencil::diag
 {
 
-/// Open the log file and record the plugin build, once per process.
+/// Open the log file and record the plugin build, once per process. Called
+/// from InitGL, never from the constructor: Arena constructs every plugin
+/// at its startup scan, and builds one instance while it tears another down
+/// on another thread, so a constructor must take microseconds and touch no
+/// file. Lines written before it are dropped.
 void init();
 
 void info( const std::string& message );

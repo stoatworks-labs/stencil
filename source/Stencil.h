@@ -39,6 +39,10 @@ public:
 	FFResult ProcessOpenGL( ProcessOpenGLStruct* pGL ) override;
 	FFResult DeInitGL() override;
 
+	/// Only to tell a draw of a new instant from the same instant drawn
+	/// again: nothing here moves with time.
+	FFResult SetTime( double time ) override;
+
 	FFResult SetFloatParameter( unsigned int index, float value ) override;
 	float GetFloatParameter( unsigned int index ) override;
 
@@ -105,6 +109,19 @@ public:
 	void SetRecordForTest( bool on );
 	/// Time the stages with glFinish on both sides (for --bench).
 	void SetTimingForTest( bool on );
+	/// false: cut every counted draw afresh, even when nothing the cut reads
+	/// has changed (--still's reference, and --bench's cost of a cut).
+	void SetReuseForTest( bool on );
+	/// Draws that ran the passes (not the same instant composited again).
+	int CountedDrawsForTest() const
+	{
+		return countedDraws;
+	}
+	/// Counted draws whose cutter ran (not last frame's cut reused).
+	int CutsForTest() const
+	{
+		return cuts;
+	}
 
 	struct Timing
 	{
@@ -154,6 +171,13 @@ public:
 
 private:
 	bool compileAll();
+	/// The last step, alone: the wall and the inks over it from `coverage`,
+	/// to the host's framebuffer. A repeat of an instant is this and nothing
+	/// else, with the frame's own lattice, layers, inks, wall and Mix.
+	void composite( GLuint hostFBO, const FFGLTextureStruct& input, const GLint* hostViewport );
+	/// Threshold, drop, bridge and cut every layer from toneValues, and
+	/// upload the cut.
+	void cutLayers( int layers, float threshold, const stencil::bridge::Settings& settings, int lw, int lh, Timing& t );
 	bool flood( const std::vector< uint32_t >& labels, int width, int height, const stencil::bridge::Region& region,
 	            std::vector< uint32_t >& second );
 
@@ -200,9 +224,51 @@ private:
 	struct Kept
 	{
 		double ax, ay, bx, by;
+		bool operator==( const Kept& o ) const
+		{
+			return ax == o.ax && ay == o.ay && bx == o.bx && by == o.by;
+		}
 	};
 	std::vector< Kept > history[ 4 ];
+	std::vector< Kept > keptBefore;///< scratch: a layer's history as the cut was handed it
 	float inks[ 4 ][ 3 ] = {};
+
+	/// What the last counted draw composited with, for a repeat.
+	struct Frame
+	{
+		int width = 0, height = 0;
+		int layers = 1, wall = 0;
+		float mix = 1.0f;
+	} frame;
+
+	//--- the same instant drawn again (Resolume's preview, output, thumbnails)
+	bool hostTimeSeen   = false;
+	double lastDrawTime = -1.0;///< the host time of the last draw that counted, raw
+	int repeatRun       = 0;   ///< repeats in a row; past kMaxRepeats the clock has stopped
+	bool haveFrame      = false;///< coverage and frame hold a finished frame to composite again
+
+	//--- the cut, reused while nothing it reads has changed
+	/// Everything the cutter reads but the tone and last frame's bridges.
+	struct CutKey
+	{
+		int latticeWidth = 0, latticeHeight = 0, layers = 0, perturb = 0;
+		float threshold = 0.0f;
+		double width = 0.0, minIslandArea = 0.0;
+		bool record = false;
+		bool operator==( const CutKey& o ) const
+		{
+			return latticeWidth == o.latticeWidth && latticeHeight == o.latticeHeight && layers == o.layers
+			       && perturb == o.perturb && threshold == o.threshold && width == o.width
+			       && minIslandArea == o.minIslandArea && record == o.record;
+		}
+	} cutKey;
+	std::vector< float > cutTone;///< the tone the last cut was made from
+	/// The last cut handed back exactly the bridges it was handed, so the
+	/// same tone and key would make the same cut again.
+	bool cutSettled = false;
+	bool reuse      = true;
+	int countedDraws = 0;
+	int cuts         = 0;
 
 	int perturb   = 0;
 	bool record   = false;

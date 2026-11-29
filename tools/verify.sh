@@ -35,8 +35,22 @@
 #                   --churn      how often bridges change on a slow sub-pixel pan
 #                   --resize     last frame's bridges survive a resize
 #                   --negative   every one of those FAILS on a perturbed model
+#                   --redraw     an instant drawn three times at one host time
+#                                (seconds, and milliseconds as Arena sends it)
+#                                is the picture drawn once, and is cut once
+#                   --still      a still is cut until it settles and then kept,
+#                                every picture the same as cut afresh
+#                   --glstate    the host's GL state comes back as it was, and
+#                                none of it reaches the passes
 #                 and again on Apple's SOFTWARE renderer (CI's), which is not
-#                 bit-repeatable and may round differently.
+#                 bit-repeatable and may round differently (all but --redraw
+#                 and --still, which are bookkeeping, and slow there).
+#   construct     a constructor takes microseconds and makes no folder, with a
+#                 quote in the log folder's name and without; the log appears
+#                 at InitGL.
+#   repeat        the fleet's --repeat contract through --pipe: a moving clip
+#                 drawn once an instant and three times (seconds, and
+#                 milliseconds) is the same bytes out.
 #   pipe          the fleet's frame contract, plus what a closed stdout (exit
 #                 1, not SIGPIPE's 141), an unknown cue, a failed render, a
 #                 stepped option, a stepped boolean, a stepped integer and a
@@ -176,7 +190,7 @@ else
 	printf '%s\n' "$out" | sed 's/^/      /'
 fi
 
-GLCHECKS="islands shortest width overspray layers stability churn resize negative"
+GLCHECKS="islands shortest width overspray layers stability churn resize negative redraw still glstate"
 for size in 320x180 1280x720; do
 	step "physics at $size"
 	for check in $GLCHECKS; do
@@ -192,9 +206,14 @@ done
 # The whole physics list again on Apple's SOFTWARE renderer, which is what
 # GitHub's macOS runners have. It is not repeatable at the last bit and may
 # round a conversion to half float the other way, so a check that asserts
-# exactness on this Mac's GPU is found here before CI finds it.
+# exactness on this Mac's GPU is found here before CI finds it. All but
+# --redraw and --still, which check the plugin's own bookkeeping -- the host's
+# time and the cut's key -- that no rasteriser changes, and which take ten
+# and five minutes here (the nested rings at the defaults are 1.5 s a frame).
+# They pass on it by hand, to 2^-20: run them after touching the shaders.
+SWCHECKS=$( printf '%s\n' $GLCHECKS | grep -vx -e redraw -e still | tr '\n' ' ' )
 step "physics at 320x180 on the software renderer (CI's)"
-for check in $GLCHECKS; do
+for check in $SWCHECKS; do
 	if out=$(SNTEST_RENDERER=software "$SNTEST" --$check --size 320x180 2>&1); then
 		pass "sntest --$check (software): $( printf '%s\n' "$out" | grep -v '^$' | tail -1 )"
 	else
@@ -202,6 +221,81 @@ for check in $GLCHECKS; do
 		printf '%s\n' "$out" | grep -v '^   ok' | sed 's/^/      /'
 	fi
 done
+
+#---------------------------------------------------------------------------
+# --construct times the FIRST constructor in a process, so each run is a
+# process of its own: once with sntest's own log folder (a name with a quote
+# in it, which the old shell `mkdir -p '...'` choked on, so nothing was ever
+# logged) and once with a plain one. TMPDIR points sntest's mkdtemp at a
+# folder this removes afterwards.
+#---------------------------------------------------------------------------
+step "construct"
+scratch=$( mktemp -d )
+for which in quoted plain; do
+	if [ "$which" = plain ]; then
+		out=$( TMPDIR="$scratch" STENCIL_LOG_DIR="$scratch/plain/log" "$SNTEST" --construct 2>&1 ); status=$?
+	else
+		out=$( TMPDIR="$scratch" "$SNTEST" --construct 2>&1 ); status=$?
+	fi
+	if [ "$status" -eq 0 ]; then
+		pass "sntest --construct, $which folder name: $( printf '%s\n' "$out" | grep ' us ' | sed 's/^.*construct: //' )"
+	else
+		fail "sntest --construct, $which folder name -- run: $SNTEST --construct"
+		printf '%s\n' "$out" | sed 's/^/      /'
+	fi
+done
+rm -rf "$scratch"
+
+#---------------------------------------------------------------------------
+# Resolume draws every instant two or more times (preview, output,
+# thumbnails) with the same SetTime. A moving clip -- rings nested three deep,
+# panned 0.37 px a frame, at the plugin's defaults, where the cutter is not
+# idempotent and a second cut moves the bridges -- through --pipe drawn once an
+# instant, three times, and three times with the host's time in milliseconds
+# from far in (as Arena sends it) must be the same bytes; and its last two
+# frames must differ, or the comparison proves nothing.
+#---------------------------------------------------------------------------
+step "repeat"
+scratch=$( mktemp -d )
+RW=160; RH=90; RN=30
+python3 - "$scratch/in.raw" $RW $RH $RN <<'PY'
+import math, sys
+w, h, n = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+out = bytearray()
+for f in range(n):
+    cx, cy = w / 2 + 0.37 * f, h / 2
+    for y in range(h):
+        for x in range(w):
+            r = math.hypot(x + 0.5 - cx, y + 0.5 - cy)
+            d = min(abs(r - 9), abs(r - 19), abs(r - 29)) - 2.5
+            v = int(round(235 - 205 * min(1.0, max(0.0, 0.5 - d))))
+            out += bytes((v, v, v, 255))
+open(sys.argv[1], 'wb').write(out)
+PY
+"$SNTEST" --pipe --size ${RW}x${RH} --repeat 1 < "$scratch/in.raw" > "$scratch/once" 2>/dev/null
+"$SNTEST" --pipe --size ${RW}x${RH} --repeat 3 < "$scratch/in.raw" > "$scratch/thrice" 2>/dev/null
+"$SNTEST" --pipe --size ${RW}x${RH} --repeat 3 --millis < "$scratch/in.raw" > "$scratch/millis" 2>/dev/null
+if summary=$( python3 - "$scratch/once" "$scratch/thrice" "$scratch/millis" $(( RW * RH * 4 )) $RN <<'PY'
+import sys
+once, thrice, millis = (open(p, 'rb').read() for p in sys.argv[1:4])
+size, frames = int(sys.argv[4]), int(sys.argv[5])
+frame = lambda data, i: data[i * size:(i + 1) * size]
+complete = all(len(d) == frames * size for d in (once, thrice, millis))
+moving = complete and frame(once, frames - 1) != frame(once, frames - 2)
+differ = [sum(frame(d, i) != frame(once, i) for i in range(frames)) for d in (thrice, millis)] if complete else None
+if not complete:
+    print('short output: %s bytes, want %d each' % ([len(d) for d in (once, thrice, millis)], frames * size))
+else:
+    print('%d frames: drawn three times an instant, %d differ from drawn once in seconds and %d in milliseconds; '
+          'the last two frames %s' % (frames, differ[0], differ[1], 'differ' if moving else 'do NOT differ'))
+sys.exit(0 if complete and moving and differ == [0, 0] else 1)
+PY
+); then
+	pass "rings panned at the defaults through --pipe -- $summary"
+else
+	fail "drawing an instant three times changed the picture -- $summary -- run: $SNTEST --redraw"
+fi
+rm -rf "$scratch"
 
 #---------------------------------------------------------------------------
 # --pipe, in the fleet's frame format. Two and a half frames in must be exactly
@@ -360,10 +454,11 @@ if [ "$(uname)" = "Darwin" ] && [ -d "$BUNDLE" ]; then
 		fail "CFBundleIdentifier is '$ident'"
 	fi
 	about=$(sed -n 's/.*versionFallback = "v\([^"]*\)".*/\1/p' source/StoatworksAbout.h)
-	if [ "$version" = "0.1.0" ] && [ "$about" = "0.1.0" ]; then
-		pass "version 0.1.0 in the plist (from CMakeLists) and in StoatworksAbout.h"
+	want=$(sed -n 's/^    VERSION \([0-9.]*\)$/\1/p' CMakeLists.txt | head -1)
+	if [ -n "$want" ] && [ "$version" = "$want" ] && [ "$about" = "$want" ]; then
+		pass "version $want in the plist (from CMakeLists) and in StoatworksAbout.h"
 	else
-		fail "version: plist '$version', StoatworksAbout.h '$about' -- both must be 0.1.0"
+		fail "version: plist '$version', StoatworksAbout.h '$about' -- both must be the project() VERSION ($want)"
 	fi
 
 	step "codesign"
@@ -394,6 +489,22 @@ if [ "$(uname)" = "Darwin" ] && [ -d "$BUNDLE" ]; then
 	else
 		printf '   skipped: oxbow not built at %s\n' "$OXBOW"
 	fi
+fi
+
+# ---------------------------------------------------------------------------
+# Arena presets: the XML compiled into the plugin (presets/arena/**.xml) must be
+# what presets/arena.json says, built by the fleet kit in
+# stoatworks-backend/resolume-presets. The kit lives outside this repo, so a
+# machine without the backend checkout skips the check.
+# ---------------------------------------------------------------------------
+step "Arena presets"
+KIT="${ARENA_PRESETS_KIT:-$HOME/Projects/infrastructure/stoatworks-backend/resolume-presets/arena_presets.py}"
+if [[ ! -f "$KIT" ]]; then
+	printf '   skipped: no kit at %s -- presets/arena/**.xml is UNCHECKED\n' "$KIT"
+elif python3 "$KIT" build . --check >/dev/null 2>&1; then
+	pass "presets/arena/**.xml agrees with presets/arena.json"
+else
+	fail "presets/arena/**.xml is stale: run $KIT build ."
 fi
 
 printf '\n'

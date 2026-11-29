@@ -21,6 +21,10 @@
 		sntest --churn                  how often bridges change on a slow sub-pixel pan
 		sntest --resize                 last frame's bridges survive a resize
 		sntest --negative               every GL check above can FAIL
+		sntest --redraw                 an instant drawn three times is the picture drawn once, cut once
+		sntest --still                  a still is cut until it settles and then kept, picture unchanged
+		sntest --glstate                the host's GL state comes back, and none of it reaches the passes
+		sntest --construct              a constructor takes microseconds and touches no file
 		sntest --offline                the checks that need no GL (what CI runs)
 		sntest --bench                  the render cost, and the bridging's share
 		sntest --dump-shaders DIR       the exact GLSL the plugin compiles
@@ -48,6 +52,7 @@
 
 #include "Bridge.h"
 #include "Controls.h"
+#include "Diag.h"
 #include "Palette.h"
 #include "Shaders.h"
 #include "Spray.h"
@@ -59,12 +64,14 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1302,6 +1309,843 @@ Image benchScene( int width, int height )
 	return blobs;
 }
 
+//---------------------------------------------------------------------------
+// Pictures compared exactly: a hash of every float, and a count of the
+// values that differ.
+//---------------------------------------------------------------------------
+uint64_t hashOf( const Image& image )
+{
+	uint64_t h = 1469598103934665603ull;//FNV-1a over the bytes
+	const unsigned char* bytes = reinterpret_cast< const unsigned char* >( image.rgba.data() );
+	for( size_t i = 0, n = image.rgba.size() * sizeof( float ); i < n; ++i )
+	{
+		h ^= bytes[ i ];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+/// Values that differ, bit for bit, or by more than `tolerance` when it is over 0.
+size_t differingValues( const Image& a, const Image& b, float tolerance = 0.0f )
+{
+	if( a.rgba.size() != b.rgba.size() )
+		return std::max( a.rgba.size(), b.rgba.size() );
+	size_t n = 0;
+	for( size_t i = 0; i < a.rgba.size(); ++i )
+		if( tolerance > 0.0f ? !( std::fabs( a.rgba[ i ] - b.rgba[ i ] ) <= tolerance )
+		                     : std::memcmp( &a.rgba[ i ], &b.rgba[ i ], sizeof( float ) ) != 0 )
+			++n;
+	return n;
+}
+
+/// A run's pictures, to compare with another run's frame by frame: a hash
+/// each where the comparison is exact, the pictures themselves where the
+/// renderer is allowed pictureTolerance().
+struct Pictures
+{
+	std::vector< uint64_t > hashes;
+	std::vector< Image > images;
+
+	void add( const Image& picture )
+	{
+		if( pictureTolerance() > 0.0f )
+			images.push_back( picture );
+		else
+			hashes.push_back( hashOf( picture ) );
+	}
+	size_t size() const { return pictureTolerance() > 0.0f ? images.size() : hashes.size(); }
+	bool same( const Pictures& other, size_t i ) const
+	{
+		if( pictureTolerance() > 0.0f )
+			return differingValues( images[ i ], other.images[ i ], pictureTolerance() ) == 0;
+		return hashes[ i ] == other.hashes[ i ];
+	}
+};
+
+/// How a check that compares two runs says what it compared to.
+const char* toleranceNote()
+{
+	return pictureTolerance() > 0.0f ? " (to 2^-20, the software renderer)" : "";
+}
+
+bool sameBridges( const std::vector< bridge::Bridge >& a, const std::vector< bridge::Bridge >& b )
+{
+	if( a.size() != b.size() )
+		return false;
+	for( size_t i = 0; i < a.size(); ++i )
+		if( a[ i ].ax != b[ i ].ax || a[ i ].ay != b[ i ].ay || a[ i ].bx != b[ i ].bx || a[ i ].by != b[ i ].by )
+			return false;
+	return true;
+}
+
+/// The plugin's own defaults, as a fresh instance has them.
+void defaults( Stencil& )
+{
+}
+
+//---------------------------------------------------------------------------
+// --redraw
+//
+// Resolume draws each instant two or more times -- preview, output,
+// thumbnails -- with SetTime repeating the same time. Nothing here moves
+// with time, but every draw read the tone back, cut every layer afresh (a
+// flood and its readback a pass, the cutter on the CPU) and handed its
+// bridges on as "last frame's" to the next draw: so the second draw of an
+// instant cut against the first draw's bridges rather than last instant's,
+// and an instant cost two whole cuts. The plugin did not take the host's
+// time at all (SetTimeSupported( false )), so it could not tell.
+//
+//   picture  40 frames of a slow sub-pixel pan (0.2 px a frame, as
+//            --churn), each drawn three times at its time, are the same
+//            pictures, float for float, as drawn once: every frame, with the
+//            host's clock in seconds from 0 and in milliseconds from 88,113.55
+//            s in (as Arena 7.29 sends it). And the bridges move during the
+//            pan, or the comparison proves nothing: on some frames drawn once
+//            the bridges are not the previous frame's. (Float for float on a
+//            GPU; to pictureTolerance() on the software renderer, which is
+//            not repeatable at the last bit.)
+//   work     an instant is cut once, however often it is drawn: 40 counted
+//            draws and as many cuts as drawn once, for 120 draws;
+//   stopped  a clock that stands still is not a repeat. Past eight draws in
+//            a row at one time every draw counts again, so twelve draws of
+//            each instant are 1 + 3 = 4 counted draws each: the stencil still
+//            follows the clip on a host whose clock has stopped;
+//   size     a draw at another size at the same time is a frame of its own,
+//            never the last frame composited at the wrong size.
+//
+// The letters on the baseline (one layer) and the nested rings at the
+// plugin's defaults (two layers, lift, drips, the concrete wall). The cost
+// of an instant, drawn once and three times, is printed for the record and
+// is not pass/fail: this Mac's GPU is shared.
+//---------------------------------------------------------------------------
+struct RedrawRun
+{
+	Pictures pictures;
+	Image last;
+	Image before;//the last frame but one
+	int counted = 0, cuts = 0, bridgeChanges = 0;
+	double ms   = 0.0;
+	bool ok     = false;
+};
+
+RedrawRun redrawRun( int width, int height, void ( *setUp )( Stencil& ), int which, int frames, int repeat, bool millis )
+{
+	RedrawRun out;
+	Session s;
+	s.repeat     = repeat;
+	s.hostUnit   = millis ? 1000.0 : 1.0;
+	s.hostOrigin = millis ? 88113.55 : 0.0;
+	setUp( s.plugin );
+	if( !s.begin( width, height ) )
+		return out;
+	const double speed = 0.2;
+	fixtures::PanCache pictures( width, height, which, static_cast< int >( std::ceil( speed * frames ) ) + 2 );
+	std::vector< bridge::Bridge > previous;
+	double seconds = 0.0;
+	out.ok         = true;
+	for( int f = 0; f < frames && out.ok; ++f )
+	{
+		s.upload( pictures.at( f * speed ) );
+		glFinish();
+		const auto start = std::chrono::steady_clock::now();
+		out.ok           = s.renderAt( f );
+		glFinish();
+		if( f >= 2 )
+			seconds += std::chrono::duration< double >( std::chrono::steady_clock::now() - start ).count();
+		const Image picture = s.readBack();
+		out.pictures.add( picture );
+		if( f == frames - 2 )
+			out.before = picture;
+		if( f == frames - 1 )
+			out.last = picture;
+		const std::vector< bridge::Bridge >& now = s.plugin.CutForTest( 1 ).bridges;
+		if( f > 0 && !sameBridges( now, previous ) )
+			++out.bridgeChanges;
+		previous = now;
+	}
+	out.counted = s.plugin.CountedDrawsForTest();
+	out.cuts    = s.plugin.CutsForTest();
+	out.ms      = frames > 2 ? seconds * 1000.0 / ( frames - 2 ) : 0.0;
+	s.end();
+	return out;
+}
+
+void runRedraw( int width, int height, bool quiet )
+{
+	constexpr int kFrames = 40;
+	struct Case
+	{
+		const char* name;
+		void ( *setUp )( Stencil& );
+		int which;
+	};
+	const Case cases[] = {
+		{ "letters, the baseline", baseline, fixtures::kLetters },
+		{ "nested rings, the defaults", defaults, fixtures::kNested },
+	};
+	for( const Case& c : cases )
+	{
+		const RedrawRun once = redrawRun( width, height, c.setUp, c.which, kFrames, 1, false );
+		for( bool millis : { false, true } )
+		{
+			const RedrawRun thrice = redrawRun( width, height, c.setUp, c.which, kFrames, 3, millis );
+			int framesDiffer       = 0;
+			for( size_t i = 0; i < once.pictures.size() && i < thrice.pictures.size(); ++i )
+				framesDiffer += once.pictures.same( thrice.pictures, i ) ? 0 : 1;
+			const size_t lastDiffer = differingValues( once.last, thrice.last, pictureTolerance() );
+			const size_t control    = differingValues( once.last, once.before, pictureTolerance() );
+			const bool pictureOk    = once.ok && thrice.ok && once.pictures.size() == static_cast< size_t >( kFrames )
+			                       && thrice.pictures.size() == static_cast< size_t >( kFrames ) && framesDiffer == 0
+			                       && control > 0 && once.bridgeChanges > 0;
+			report( pictureOk, quiet,
+			        "redraw: %-27s each frame drawn 3 times, host clock in %s: %d of %d frames differ from drawn once%s "
+			        "(the last by %zu values; the last two frames drawn once differ by %zu, and the bridges moved on %d "
+			        "frames)",
+			        c.name, millis ? "ms from 88,113.55 s" : "seconds from 0", framesDiffer, kFrames, toleranceNote(),
+			        lastDiffer, control, once.bridgeChanges );
+			const bool workOk = thrice.counted == kFrames && thrice.cuts == once.cuts && once.cuts > 0;
+			report( workOk, quiet,
+			        "redraw: %-27s %d draws (3 an instant, %s): %d counted and %d cut, want %d and %d (drawn once: %d "
+			        "and %d)",
+			        c.name, 3 * kFrames, millis ? "ms" : "s", thrice.counted, thrice.cuts, kFrames, once.cuts, once.counted,
+			        once.cuts );
+			if( !quiet && !millis )
+				std::printf( "          redraw: %-27s an instant costs %.3f ms drawn once, %.3f ms drawn 3 times (for "
+				             "the record)\n",
+				             c.name, once.ms, thrice.ms );
+		}
+	}
+
+	//A clock that has stopped: twelve draws at each time.
+	{
+		const RedrawRun stopped = redrawRun( width, height, baseline, fixtures::kLetters, kFrames, 12, true );
+		report( stopped.ok && stopped.counted == 4 * kFrames, quiet,
+		        "redraw: a stopped clock (each frame drawn 12 times): %d counted draws for %d frames, want %d (one, then "
+		        "every draw past 8 in a row)",
+		        stopped.counted, kFrames, 4 * kFrames );
+	}
+
+	//Another size at the same time: a frame of its own.
+	{
+		Session s;
+		baseline( s.plugin );
+		bool ok = s.begin( width, height );
+		fixtures::PanCache big( width, height, fixtures::kLetters, 4 );
+		for( int f = 0; f < 4 && ok; ++f )
+			ok = s.renderAt( f, big.at( 0.2 * f ) );
+		const int before = s.plugin.CountedDrawsForTest();
+		const int w2 = std::max( 32, width / 2 ), h2 = std::max( 18, height / 2 );
+		s.resize( w2, h2 );
+		ok               = ok && s.renderAt( 3, fixtures::smoothImage( fixtures::kLetters, w2, h2 ) );
+		const int after  = s.plugin.CountedDrawsForTest();
+		const int latticeHeight = s.plugin.LatticeHeightForTest();
+		s.end();
+		const int wantHeight = ( h2 + Stencil::LatticeScale( h2 ) - 1 ) / Stencil::LatticeScale( h2 );
+		report( ok && after == before + 1 && latticeHeight == wantHeight, quiet,
+		        "redraw: a draw at %dx%d at the same time as the last at %dx%d is a frame of its own: %d -> %d counted "
+		        "draws, lattice %d rows (want %d)",
+		        w2, h2, width, height, before, after, latticeHeight, wantHeight );
+	}
+}
+
+//---------------------------------------------------------------------------
+// --still
+//
+// The cut is a function of the tone, the cut's controls (Layers, Threshold,
+// Bridge Width, Min Island) and last frame's bridges, and of nothing else.
+// A still clip -- a logo, a title, a paused clip -- was cut afresh on every
+// frame regardless, as was one whose paint controls were being moved: the
+// floods, their readbacks and the cutter, for the same stencil. The plugin
+// keeps the cut while the tone is the last cut's to the bit, the cut's
+// controls are the same, and the last cut handed back exactly the bridges it
+// was handed (so cutting again would make the same cut).
+//
+//   same     every frame of each run is the same picture, float for float,
+//            and the same bridges, as with every frame cut afresh
+//            (SetReuseForTest( false ), the old way) -- to pictureTolerance()
+//            on the software renderer;
+//   settle   a still is cut at most 3 times in its first 10 frames (once, and
+//            again until its bridges come back unchanged), where afresh cuts
+//            all 10;
+//   paint    Pressure, Lift, Drips, Distance, Palette, Wall and Mix moved over
+//            the still, one a frame, cut nothing more;
+//   cut      Threshold, then Bridge Width, moved: each cuts again;
+//   moving   a clip that moves a pixel every fifth frame is cut on every
+//            frame it moved, and the pictures are afresh's.
+//
+// The bench scene at the plugin's defaults (two layers) and the letters on
+// the baseline (one layer).
+//---------------------------------------------------------------------------
+struct StillRun
+{
+	Pictures pictures;
+	std::vector< std::vector< bridge::Bridge > > bridges;
+	std::vector< int > cutsAt;//cuts so far, after each frame
+	bool ok = false;
+};
+
+void runStill( int width, int height, bool quiet )
+{
+	constexpr int kFrames = 30;
+	struct Cue
+	{
+		int frame;
+		const char* name;
+		float value;
+	};
+	const Cue cues[] = {
+		{ 10, "Pressure", 0.3f },     { 11, "Lift", 0.8f },  { 12, "Drips", 0.9f }, { 13, "Distance", 0.6f },
+		{ 14, "Palette", 2.0f },      { 15, "Wall", 1.0f },  { 16, "Mix", 0.5f },   { 20, "Threshold", 0.62f },
+		{ 25, "Bridge Width", 0.8f },
+	};
+
+	struct Case
+	{
+		const char* name;
+		void ( *setUp )( Stencil& );
+		bool bench;
+	};
+	const Case cases[] = {
+		{ "the bench scene, the defaults", defaults, true },
+		{ "letters, the baseline", baseline, false },
+	};
+
+	for( const Case& c : cases )
+	{
+		const Image still = c.bench ? benchScene( width, height ) : fixtures::smoothImage( fixtures::kLetters, width, height );
+		fixtures::PanCache pan( width, height, c.bench ? fixtures::kBlobs : fixtures::kLetters, 8 );
+
+		auto run = [ & ]( bool reuse, bool moving ) {
+			StillRun out;
+			Session s;
+			c.setUp( s.plugin );
+			s.plugin.SetReuseForTest( reuse );
+			if( !s.begin( width, height ) )
+				return out;
+			out.ok = true;
+			for( int f = 0; f < kFrames && out.ok; ++f )
+			{
+				if( !moving )
+					for( const Cue& q : cues )
+						if( q.frame == f )
+							set( s.plugin, q.name, q.value );
+				s.upload( moving ? pan.at( static_cast< double >( f / 5 ) ) : still );
+				out.ok = s.renderAt( f );
+				out.pictures.add( s.readBack() );
+				out.bridges.push_back( s.plugin.CutForTest( 1 ).bridges );
+				out.cutsAt.push_back( s.plugin.CutsForTest() );
+			}
+			s.end();
+			return out;
+		};
+
+		for( bool moving : { false, true } )
+		{
+			const StillRun kept   = run( true, moving );
+			const StillRun afresh = run( false, moving );
+			int differ = 0, bridgesDiffer = 0;
+			for( size_t i = 0; i < kept.pictures.size() && i < afresh.pictures.size(); ++i )
+			{
+				differ += kept.pictures.same( afresh.pictures, i ) ? 0 : 1;
+				bridgesDiffer += sameBridges( kept.bridges[ i ], afresh.bridges[ i ] ) ? 0 : 1;
+			}
+			const bool complete = kept.ok && afresh.ok && kept.pictures.size() == static_cast< size_t >( kFrames )
+			                      && afresh.pictures.size() == static_cast< size_t >( kFrames );
+			report( complete && differ == 0 && bridgesDiffer == 0, quiet,
+			        "still: %-30s %s: %d of %d frames differ from every frame cut afresh%s, %d in their bridges", c.name,
+			        moving ? "moving a pixel every fifth frame" : "a still, its controls moved", differ, kFrames,
+			        toleranceNote(), bridgesDiffer );
+			if( !complete )
+				continue;
+			const int cutsAfresh = afresh.cutsAt.back();
+			if( !moving )
+			{
+				auto cutsIn = [ & ]( int from, int to ) {//frames [from, to]
+					return kept.cutsAt[ static_cast< size_t >( to ) ] - ( from > 0 ? kept.cutsAt[ static_cast< size_t >( from - 1 ) ] : 0 );
+				};
+				const int settle = cutsIn( 0, 9 ), paint = cutsIn( 10, 19 ), threshold = cutsIn( 20, 24 ),
+				          bridgeWidth = cutsIn( 25, 29 );
+				report( settle >= 1 && settle <= 3 && cutsAfresh == kFrames, quiet,
+				        "still: %-30s cut %d times in its first 10 frames (want 1 to 3; afresh %d of %d frames)", c.name,
+				        settle, cutsAfresh, kFrames );
+				report( paint == 0, quiet,
+				        "still: %-30s Pressure, Lift, Drips, Distance, Palette, Wall and Mix moved, one a frame: %d cuts "
+				        "(want 0)",
+				        c.name, paint );
+				report( threshold >= 1 && bridgeWidth >= 1, quiet,
+				        "still: %-30s Threshold moved: %d cuts, then Bridge Width: %d (want at least 1 each)", c.name,
+				        threshold, bridgeWidth );
+			}
+			else
+			{
+				//It moves on frames 5, 10, 15, 20 and 25, and each of those
+				//must be cut; frame 0 too.
+				int missed = 0;
+				for( int f = 0; f < kFrames; f += 5 )
+					missed += kept.cutsAt[ static_cast< size_t >( f ) ] > ( f > 0 ? kept.cutsAt[ static_cast< size_t >( f - 1 ) ] : 0 ) ? 0 : 1;
+				const int cuts = kept.cutsAt.back();
+				report( missed == 0 && cuts < cutsAfresh, quiet,
+				        "still: %-30s moving: cut %d times in %d frames (afresh %d), and on every frame it moved: %d "
+				        "missed",
+				        c.name, cuts, kFrames, cutsAfresh, missed );
+			}
+		}
+	}
+}
+
+//---------------------------------------------------------------------------
+// --glstate
+//
+// A host keeps its own GL state across a plugin call and draws the rest of
+// the composition with what it finds. So before every ProcessOpenGL, every
+// piece of state the passes touch is set to something that is NOT its
+// default -- blending on, additive and reverse-subtracting, a depth test, a
+// scissor round a quarter of the frame, culling everything, texture unit 3
+// active with a texture on each of units 0 to 3, a program, a vertex array,
+// an array buffer, pack and unpack alignments, a clear colour, a read
+// framebuffer that is not the draw one, and pixel pack and unpack buffers
+// with row lengths -- and read back after it. Every item must come back as it
+// was set, on every frame, and the picture must be identical, float for
+// float (to pictureTolerance() on the software renderer), to the same frames
+// drawn from a clean state: what the host left on must not reach the passes. The defaults on a pan (every frame a cut: the
+// tone's readback, a flood and its readback a pass, the uploads), From Clip
+// over the clip at Mix 0.5 (the colour readback), and the defaults with each
+// instant drawn twice (a repeat composites alone), four frames each. Then
+// InitGL and DeInitGL, each with all of it at once.
+//---------------------------------------------------------------------------
+struct GlProbe
+{
+	GLuint textures[ 4 ] = {};
+	GLuint program = 0, vao = 0, arrayBuffer = 0, packBuffer = 0, unpackBuffer = 0;
+	GLuint readTexture = 0, readFBO = 0;
+	int width = 0, height = 0;
+	GLuint drawFBO = 0;
+
+	void make()
+	{
+		const unsigned char texel[ 4 ] = { 10, 20, 30, 40 };
+		for( GLuint& t : textures )
+			t = makeTexture( 1, 1, GL_RGBA8, GL_UNSIGNED_BYTE, texel );
+
+		const char* vertex   = "#version 410 core\nlayout( location = 0 ) in vec4 p;\nvoid main() { gl_Position = p; }\n";
+		const char* fragment = "#version 410 core\nout vec4 c;\nvoid main() { c = vec4( 1.0 ); }\n";
+		const GLuint vs      = glCreateShader( GL_VERTEX_SHADER );
+		const GLuint fs      = glCreateShader( GL_FRAGMENT_SHADER );
+		glShaderSource( vs, 1, &vertex, nullptr );
+		glShaderSource( fs, 1, &fragment, nullptr );
+		glCompileShader( vs );
+		glCompileShader( fs );
+		program = glCreateProgram();
+		glAttachShader( program, vs );
+		glAttachShader( program, fs );
+		glLinkProgram( program );
+		glDeleteShader( vs );
+		glDeleteShader( fs );
+
+		glGenVertexArrays( 1, &vao );
+		GLuint buffers[ 3 ] = {};
+		glGenBuffers( 3, buffers );
+		arrayBuffer  = buffers[ 0 ];
+		packBuffer   = buffers[ 1 ];
+		unpackBuffer = buffers[ 2 ];
+		for( GLuint b : buffers )
+		{
+			glBindBuffer( GL_COPY_WRITE_BUFFER, b );
+			glBufferData( GL_COPY_WRITE_BUFFER, 64, nullptr, GL_STATIC_DRAW );
+		}
+		glBindBuffer( GL_COPY_WRITE_BUFFER, 0 );
+
+		readTexture = makeTexture( 1, 1, GL_RGBA8, GL_UNSIGNED_BYTE, texel );
+		readFBO     = makeFramebuffer( readTexture );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	}
+
+	void drop()
+	{
+		glDeleteTextures( 4, textures );
+		glDeleteProgram( program );
+		glDeleteVertexArrays( 1, &vao );
+		const GLuint buffers[ 3 ] = { arrayBuffer, packBuffer, unpackBuffer };
+		glDeleteBuffers( 3, buffers );
+		glDeleteFramebuffers( 1, &readFBO );
+		glDeleteTextures( 1, &readTexture );
+	}
+
+	/// Which state to leave dirty: what a host keeps bound between calls
+	/// (`kept`), what would change what a pass draws (`reaching`), and pixel
+	/// buffers with row lengths (`transfer`), which would change what every
+	/// readback and every upload and allocation read and write.
+	bool kept = true, reaching = true, transfer = true;
+
+	void dirty() const
+	{
+		glBindFramebuffer( GL_DRAW_FRAMEBUFFER, drawFBO );
+		glViewport( 0, 0, width, height );//the host's viewport is its output
+		if( kept )
+		{
+			glBindFramebuffer( GL_READ_FRAMEBUFFER, readFBO );
+			glClearColor( 0.25f, 0.5f, 0.75f, 1.0f );
+			for( int u = 0; u < 4; ++u )
+			{
+				glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + u ) );
+				glBindTexture( GL_TEXTURE_2D, textures[ u ] );
+			}
+			glActiveTexture( GL_TEXTURE3 );
+			glUseProgram( program );
+			glBindVertexArray( vao );
+			glBindBuffer( GL_ARRAY_BUFFER, arrayBuffer );
+			glPixelStorei( GL_PACK_ALIGNMENT, 2 );
+			glPixelStorei( GL_UNPACK_ALIGNMENT, 8 );
+		}
+		if( reaching )
+		{
+			glEnable( GL_BLEND );
+			glBlendFunc( GL_ONE, GL_ONE );
+			glBlendEquation( GL_FUNC_REVERSE_SUBTRACT );
+			glEnable( GL_DEPTH_TEST );
+			glEnable( GL_SCISSOR_TEST );
+			glScissor( 0, 0, width / 2, height / 2 );
+			glEnable( GL_CULL_FACE );
+			glCullFace( GL_FRONT_AND_BACK );
+		}
+		if( transfer )
+		{
+			glBindBuffer( GL_PIXEL_PACK_BUFFER, packBuffer );
+			glPixelStorei( GL_PACK_ROW_LENGTH, 5 );
+			glBindBuffer( GL_PIXEL_UNPACK_BUFFER, unpackBuffer );
+			glPixelStorei( GL_UNPACK_ROW_LENGTH, 3 );
+		}
+	}
+
+	/// Each item that did not come back as `dirty` left it (or as `clean`
+	/// left it, for what this pass did not dirty).
+	std::vector< std::string > changed() const
+	{
+		std::vector< std::string > out;
+		auto integer = [ & ]( const char* name, GLenum what, GLint want ) {
+			GLint v = 0;
+			glGetIntegerv( what, &v );
+			if( v != want )
+				out.push_back( std::string( name ) + " " + std::to_string( want ) + " -> " + std::to_string( v ) );
+		};
+		auto enabled = [ & ]( const char* name, GLenum cap, bool want ) {
+			if( ( glIsEnabled( cap ) == GL_TRUE ) != want )
+				out.push_back( std::string( name ) + ( want ? " on -> off" : " off -> on" ) );
+		};
+		auto id = []( GLuint object, bool dirtied ) { return dirtied ? static_cast< GLint >( object ) : 0; };
+
+		GLint viewport[ 4 ] = {};
+		glGetIntegerv( GL_VIEWPORT, viewport );
+		if( viewport[ 0 ] != 0 || viewport[ 1 ] != 0 || viewport[ 2 ] != width || viewport[ 3 ] != height )
+			out.push_back( "viewport" );
+		GLfloat clear[ 4 ] = {};
+		glGetFloatv( GL_COLOR_CLEAR_VALUE, clear );
+		const GLfloat wantClear[ 4 ] = { kept ? 0.25f : 0.0f, kept ? 0.5f : 0.0f, kept ? 0.75f : 0.0f, kept ? 1.0f : 0.0f };
+		if( std::memcmp( clear, wantClear, sizeof( clear ) ) != 0 )
+			out.push_back( "clear colour" );
+		integer( "active texture", GL_ACTIVE_TEXTURE, kept ? GL_TEXTURE3 : GL_TEXTURE0 );
+		for( int u = 0; u < 4; ++u )
+		{
+			glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + u ) );
+			const std::string name = "texture on unit " + std::to_string( u );
+			integer( name.c_str(), GL_TEXTURE_BINDING_2D, id( textures[ u ], kept ) );
+		}
+		glActiveTexture( kept ? GL_TEXTURE3 : GL_TEXTURE0 );
+		integer( "program", GL_CURRENT_PROGRAM, id( program, kept ) );
+		integer( "vertex array", GL_VERTEX_ARRAY_BINDING, id( vao, kept ) );
+		integer( "array buffer", GL_ARRAY_BUFFER_BINDING, id( arrayBuffer, kept ) );
+		integer( "pack alignment", GL_PACK_ALIGNMENT, kept ? 2 : 4 );
+		integer( "unpack alignment", GL_UNPACK_ALIGNMENT, kept ? 8 : 4 );
+		integer( "draw framebuffer", GL_DRAW_FRAMEBUFFER_BINDING, static_cast< GLint >( drawFBO ) );
+		integer( "read framebuffer", GL_READ_FRAMEBUFFER_BINDING, static_cast< GLint >( kept ? readFBO : drawFBO ) );
+
+		enabled( "blend", GL_BLEND, reaching );
+		integer( "blend src", GL_BLEND_SRC_RGB, GL_ONE );
+		integer( "blend dst", GL_BLEND_DST_RGB, reaching ? GL_ONE : GL_ZERO );
+		integer( "blend equation", GL_BLEND_EQUATION_RGB, reaching ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD );
+		integer( "blend equation alpha", GL_BLEND_EQUATION_ALPHA, reaching ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD );
+		enabled( "depth test", GL_DEPTH_TEST, reaching );
+		enabled( "scissor test", GL_SCISSOR_TEST, reaching );
+		if( reaching )
+		{
+			GLint scissor[ 4 ] = {};
+			glGetIntegerv( GL_SCISSOR_BOX, scissor );
+			if( scissor[ 0 ] != 0 || scissor[ 1 ] != 0 || scissor[ 2 ] != width / 2 || scissor[ 3 ] != height / 2 )
+				out.push_back( "scissor box" );
+		}
+		enabled( "cull face", GL_CULL_FACE, reaching );
+		integer( "cull mode", GL_CULL_FACE_MODE, reaching ? GL_FRONT_AND_BACK : GL_BACK );
+		integer( "pack buffer", GL_PIXEL_PACK_BUFFER_BINDING, id( packBuffer, transfer ) );
+		integer( "pack row length", GL_PACK_ROW_LENGTH, transfer ? 5 : 0 );
+		integer( "unpack buffer", GL_PIXEL_UNPACK_BUFFER_BINDING, id( unpackBuffer, transfer ) );
+		integer( "unpack row length", GL_UNPACK_ROW_LENGTH, transfer ? 3 : 0 );
+		return out;
+	}
+
+	/// Back to GL's defaults, so the harness's own uploads and reads work.
+	static void clean()
+	{
+		for( int u = 3; u >= 0; --u )
+		{
+			glActiveTexture( static_cast< GLenum >( GL_TEXTURE0 + u ) );
+			glBindTexture( GL_TEXTURE_2D, 0 );
+		}
+		glUseProgram( 0 );
+		glBindVertexArray( 0 );
+		glBindBuffer( GL_ARRAY_BUFFER, 0 );
+		glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+		glPixelStorei( GL_PACK_ALIGNMENT, 4 );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+		glPixelStorei( GL_PACK_ROW_LENGTH, 0 );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+		glDisable( GL_BLEND );
+		glBlendFunc( GL_ONE, GL_ZERO );
+		glBlendEquation( GL_FUNC_ADD );
+		glDisable( GL_DEPTH_TEST );
+		glDisable( GL_SCISSOR_TEST );
+		glDisable( GL_CULL_FACE );
+		glCullFace( GL_BACK );
+		glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+		glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	}
+};
+
+void fromClipOverClip( Stencil& p )
+{
+	set( p, "Layer Colours", static_cast< float >( controls::kFromClip ) );
+	set( p, "Wall", static_cast< float >( controls::kWallClip ) );
+	set( p, "Mix", 0.5f );
+}
+
+void runGlState( int width, int height, bool quiet )
+{
+	constexpr int kFrames = 4;
+	struct Config
+	{
+		const char* name;
+		void ( *setUp )( Stencil& );
+		int repeat;
+	};
+	const Config configs[] = {
+		{ "the defaults", defaults, 1 },
+		{ "From Clip over the clip, Mix 0.5", fromClipOverClip, 1 },
+		{ "the defaults, each instant drawn twice", defaults, 2 },
+	};
+	struct Pass
+	{
+		const char* name;
+		bool kept, reaching, transfer;
+	};
+	const Pass passes[] = {
+		{ "what a host keeps bound", true, false, false },
+		{ "what would change the passes", false, true, false },
+		{ "what would change a readback or an upload", false, false, true },
+		{ "all of it at once", true, true, true },
+	};
+
+	for( const Config& config : configs )
+	{
+		fixtures::PanCache pictures( width, height, fixtures::kBlobs, 4 );
+		auto setUp = [ & ]( Session& session ) {
+			config.setUp( session.plugin );
+			session.repeat = config.repeat;
+			return session.begin( width, height );
+		};
+
+		Image clean;
+		{
+			Session session;
+			if( !setUp( session ) )
+			{
+				report( false, quiet, "glstate: InitGL failed" );
+				return;
+			}
+			for( int frame = 0; frame < kFrames; ++frame )
+				session.renderAt( frame, pictures.at( 0.5 * frame ) );
+			clean = session.readBack();
+			session.end();
+		}
+
+		for( const Pass& pass : passes )
+		{
+			std::vector< std::string > firstChanged;
+			int framesChanged = 0, framesFailed = 0;
+			Image dirty;
+			{
+				Session session;
+				if( !setUp( session ) )
+				{
+					report( false, quiet, "glstate: InitGL failed" );
+					return;
+				}
+				GlProbe probe;
+				probe.make();
+				probe.width    = width;
+				probe.height   = height;
+				probe.drawFBO  = session.outputFBO;
+				probe.kept     = pass.kept;
+				probe.reaching = pass.reaching;
+				probe.transfer = pass.transfer;
+				GlProbe::clean();
+				session.beforeProcess = [ & ] { probe.dirty(); };
+				session.afterProcess  = [ & ] {
+					const std::vector< std::string > changed = probe.changed();
+					if( !changed.empty() )
+					{
+						++framesChanged;
+						if( firstChanged.empty() )
+							firstChanged = changed;
+					}
+					GlProbe::clean();
+				};
+				for( int frame = 0; frame < kFrames; ++frame )
+					if( !session.renderAt( frame, pictures.at( 0.5 * frame ) ) )
+						++framesFailed;
+				session.beforeProcess = nullptr;
+				session.afterProcess  = nullptr;
+				dirty                 = session.readBack();
+				probe.drop();
+				session.end();
+			}
+
+			const size_t differing = differingValues( clean, dirty, pictureTolerance() );
+			const int draws        = kFrames * config.repeat;
+			std::string items;
+			for( const std::string& item : firstChanged )
+				items += ( items.empty() ? "" : "; " ) + item;
+			report( framesChanged == 0, quiet, "glstate: %s, %s: %d of %d draws gave the host back changed state%s%s",
+			        config.name, pass.name, framesChanged, draws, items.empty() ? "" : ": ", items.c_str() );
+			report( differing == 0 && framesFailed == 0, quiet,
+			        "glstate: %s, %s: against a clean state %zu of %zu values differ%s, %d frames failed", config.name,
+			        pass.name, differing, clean.rgba.size(), toleranceNote(), framesFailed );
+		}
+	}
+
+	//InitGL and DeInitGL, with everything dirty: compiling the shaders, the
+	//quad's scoped bindings and freeing it all must leave the host's state as
+	//it was too.
+	for( int which = 0; which < 2; ++which )
+	{
+		Stencil plugin;
+		GlProbe probe;
+		probe.make();
+		probe.width  = width;
+		probe.height = height;
+		GlProbe::clean();
+		probe.drawFBO               = 0;
+		FFGLViewportStruct viewport = {};
+		viewport.width              = static_cast< FFUInt32 >( width );
+		viewport.height             = static_cast< FFUInt32 >( height );
+		if( which == 0 )
+			probe.dirty();
+		const bool initialised = plugin.InitGL( &viewport ) == FF_SUCCESS;
+		std::vector< std::string > changed;
+		if( which == 0 )
+			changed = probe.changed();
+		GlProbe::clean();
+		if( initialised )
+		{
+			if( which == 1 )
+				probe.dirty();
+			plugin.DeInitGL();
+			if( which == 1 )
+				changed = probe.changed();
+			GlProbe::clean();
+		}
+		probe.drop();
+		std::string items;
+		for( const std::string& item : changed )
+			items += ( items.empty() ? "" : "; " ) + item;
+		report( initialised && changed.empty(), quiet, "glstate: %s with all of it at once: %zu items changed%s%s%s",
+		        which == 0 ? "InitGL" : "DeInitGL", changed.size(), initialised ? "" : ", and InitGL failed",
+		        items.empty() ? "" : ": ", items.c_str() );
+	}
+}
+
+//---------------------------------------------------------------------------
+// --construct
+//
+// A constructor must take microseconds. Arena 7.29 deinitialises one
+// instance on another thread while it constructs the next, and the SDK's
+// prototype can be deleted mid-instantiateGL behind a slow constructor; and
+// Arena constructs every plugin at its startup scan. The constructor used
+// to open the log: fork a shell for `mkdir -p '<folder>'` -- milliseconds,
+// and broken outright by a quote in the path, so nothing was ever logged.
+//
+// Run alone in its own process (main refuses otherwise), with
+// STENCIL_LOG_DIR naming a folder that does not exist yet (main makes one
+// with a quote in its name unless it is set): 50 constructions, the first
+// under a millisecond, no folder made by any of them, and after InitGL a log
+// in that folder that says the plugin loaded. A folder main made is removed
+// afterwards.
+//---------------------------------------------------------------------------
+std::string g_madeLogRoot; // main's mkdtemp folder, when it made one
+
+void removeMadeLogRoot()
+{
+	if( g_madeLogRoot.empty() )
+		return;
+	const std::string folder = g_madeLogRoot + "/it's the log";
+	if( DIR* const dir = ::opendir( folder.c_str() ) )
+	{
+		while( const dirent* const entry = ::readdir( dir ) )
+			if( std::strcmp( entry->d_name, "." ) != 0 && std::strcmp( entry->d_name, ".." ) != 0 )
+				::unlink( ( folder + "/" + entry->d_name ).c_str() );
+		::closedir( dir );
+	}
+	::rmdir( folder.c_str() );
+	::rmdir( g_madeLogRoot.c_str() );
+}
+
+void runConstruct( int width, int height )
+{
+	const char* const dir    = std::getenv( "STENCIL_LOG_DIR" );
+	const std::string folder = dir != nullptr ? dir : "";
+	struct stat info {};
+	if( folder.empty() || ::stat( folder.c_str(), &info ) == 0 )
+	{
+		report( false, false, "construct: needs STENCIL_LOG_DIR naming a folder that does not exist yet (main does this)" );
+		return;
+	}
+
+	const int count = 50;
+	double first = 0.0, slowest = 0.0;
+	std::vector< Stencil* > made;
+	for( int i = 0; i < count; ++i )
+	{
+		const auto start = std::chrono::steady_clock::now();
+		made.push_back( new Stencil() );
+		const double us = std::chrono::duration< double, std::micro >( std::chrono::steady_clock::now() - start ).count();
+		if( i == 0 )
+			first = us;
+		slowest = std::max( slowest, us );
+	}
+	const bool noFolder = ::stat( folder.c_str(), &info ) != 0;
+
+	FFGLViewportStruct viewport = {};
+	viewport.width              = static_cast< FFUInt32 >( width );
+	viewport.height             = static_cast< FFUInt32 >( height );
+	const bool initialised      = made[ 0 ]->InitGL( &viewport ) == FF_SUCCESS;
+	if( initialised )
+		made[ 0 ]->DeInitGL();
+	for( Stencil* s : made )
+		delete s;
+
+	std::ifstream log( diag::logPath() );
+	std::string line;
+	bool loaded = false;
+	while( std::getline( log, line ) )
+		loaded = loaded || line.find( "plugin loaded" ) != std::string::npos;
+
+	report( first < 1000.0, false, "construct: %d instances, the first %.0f us (under 1000), the slowest %.0f us", count, first,
+	        slowest );
+	report( noFolder, false, "construct: no log folder made by a constructor" );
+	report( loaded && initialised, false, "construct: after InitGL the log is in %s and says the plugin loaded: %s",
+	        folder.c_str(), loaded ? "yes" : "no" );
+	removeMadeLogRoot();
+}
+
 int runBench( const std::vector< std::string >& settings, int frames, bool fourK )
 {
 	struct Size
@@ -1315,7 +2159,8 @@ int runBench( const std::vector< std::string >& settings, int frames, bool fourK
 	std::printf( "the defaults on the bench scene (blobs through letters), %d frames, best of three runs, after a warm-up, "
 	             "glFinish both sides\n\n",
 	             frames );
-	std::printf( "resolution  lattice    ms/frame   detect  flood   cutter  paint   passes  islands  bridges  label ms  grids flooded\n" );
+	std::printf( "resolution  lattice    ms/frame   detect  flood   cutter  paint   passes  islands  bridges  label ms  grids flooded"
+	             "  2 draws  still\n" );
 	for( const Size& size : sizes )
 	{
 		Session s;
@@ -1327,6 +2172,9 @@ int runBench( const std::vector< std::string >& settings, int frames, bool fourK
 		}
 		if( !s.begin( size.width, size.height ) )
 			return 1;
+		//Every frame cut afresh, as a moving clip is: the bench scene is a
+		//still, which would otherwise be cut twice and then kept.
+		s.plugin.SetReuseForTest( false );
 		s.upload( benchScene( size.width, size.height ) );
 		for( int f = 0; f < 10; ++f )
 			s.render();
@@ -1376,16 +2224,46 @@ int runBench( const std::vector< std::string >& settings, int frames, bool fourK
 				labelBest = std::min( labelBest, std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - start ).count() );
 			}
 		}
-		std::printf( "%s   %4dx%-4d  %7.3f   %6.3f  %6.3f  %6.3f  %6.3f  %4d    %5d    %5d     %6.3f    %5.2f\n", size.name,
-		             s.plugin.LatticeWidthForTest(), s.plugin.LatticeHeightForTest(), best, t.detect, t.flood, t.cutter,
-		             t.paint, t.passes, islands, bridges, labelBest, grids > 0.0 ? flooded / grids : 0.0 );
+		s.plugin.SetTimingForTest( false );
+
+		//An instant drawn twice, as Resolume draws its preview and its
+		//output, each instant cut afresh; and the still as it runs, its cut
+		//kept. Both through SetTime, as a host draws, and best of three.
+		auto perInstant = [ & ]( int repeat, bool reuse ) {
+			s.repeat = repeat;
+			s.plugin.SetReuseForTest( reuse );
+			int instant = 1000;
+			for( int f = 0; f < 10; ++f )
+				s.renderAt( instant++ );
+			glFinish();
+			double fastest = 1e9;
+			for( int run = 0; run < 3; ++run )
+			{
+				const auto start = std::chrono::steady_clock::now();
+				for( int f = 0; f < frames; ++f )
+					s.renderAt( instant++ );
+				glFinish();
+				fastest = std::min( fastest, std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - start ).count() / frames );
+			}
+			s.repeat = 1;
+			return fastest;
+		};
+		const double twice = perInstant( 2, false );
+		const double still = perInstant( 1, true );
+		std::printf( "%s   %4dx%-4d  %7.3f   %6.3f  %6.3f  %6.3f  %6.3f  %4d    %5d    %5d     %6.3f    %5.2f        %7.3f  %6.3f\n",
+		             size.name, s.plugin.LatticeWidthForTest(), s.plugin.LatticeHeightForTest(), best, t.detect, t.flood,
+		             t.cutter, t.paint, t.passes, islands, bridges, labelBest, grids > 0.0 ? flooded / grids : 0.0, twice,
+		             still );
 		s.end();
 	}
 	std::printf( "\ndetect = detect + smooth + the tone's readback; flood = every flood pass of every layer, with its label\n"
 	             "upload and seed readback (GPU, and the stall); cutter = labelling, choosing and cutting on the CPU;\n"
 	             "paint = spray, creep, settle and the composite; label = one union-find labelling of one layer's grid\n"
 	             "on the CPU (part of cutter); grids flooded = cells flooded over every pass, in whole grids a layer\n"
-	             "(1 would be one full flood per layer). The stage times are the best of ten frames each.\n" );
+	             "(1 would be one full flood per layer). The stage times are the best of ten frames each.\n"
+	             "ms/frame and the stages cut every frame afresh, as a moving clip is cut; 2 draws = ms an instant\n"
+	             "drawn twice at one host time, as Resolume draws its preview and its output (cut once); still = ms a\n"
+	             "frame of the still bench scene through SetTime, its cut kept once it has settled.\n" );
 	return 0;
 }
 
@@ -1519,6 +2397,10 @@ void usage()
 		"  --churn             how often bridges change on a slow sub-pixel pan, kept and not\n"
 		"  --resize            last frame's bridges survive a resize\n"
 		"  --negative          every check above can fail\n"
+		"  --redraw            an instant drawn 3 times is the picture drawn once, cut once; a stopped clock\n"
+		"  --still             a still is cut until it settles, then kept: the same pictures as cut afresh\n"
+		"  --glstate           the host's GL state comes back as it was, and none of it reaches the passes\n"
+		"  --construct         a constructor takes microseconds and makes no folder (run alone)\n"
 		"  --perturb BITS      run the checks verbosely against a perturbed model (bits in Bridge.h, Stencil.h)\n"
 		"\n"
 		"  checks that need no GL:\n"
@@ -1530,6 +2412,10 @@ void usage()
 		"  --dump-shaders DIR  write the exact GLSL the plugin compiles\n"
 		"  --pipe              raw RGBA frames on stdin, raw RGBA frames on stdout\n"
 		"  --script PATH       parameter cues for --pipe: 'frame Parameter Name value'\n"
+		"  --repeat N          --out and --pipe draw every frame N times at its host time, as Resolume\n"
+		"                      draws its preview, output and thumbnails (default 1)\n"
+		"  --millis            --out and --pipe send the host's time in milliseconds from 88,113.55 s in,\n"
+		"                      as Arena does, not seconds from 0\n"
 		"  --help\n" );
 }
 
@@ -1574,7 +2460,8 @@ int main( int argc, char** argv )
 	std::vector< std::string > checks;
 
 	const std::set< std::string > rendered = { "--islands", "--shortest", "--width", "--overspray", "--layers",
-		                                       "--stability", "--churn", "--resize", "--negative" };
+		                                       "--stability", "--churn", "--resize", "--negative", "--redraw",
+		                                       "--still", "--glstate", "--construct" };
 	const std::set< std::string > offline  = { "--names", "--exact", "--cutter", "--band", "--footprint", "--offline" };
 
 	for( int i = 1; i < argc; ++i )
@@ -1624,6 +2511,10 @@ int main( int argc, char** argv )
 			wantPipe = true;
 		else if( argument == "--allow-no-gl" )
 			allowNoGL = true;
+		else if( argument == "--repeat" && hasNext )
+			g_repeat = std::max( 1, std::atoi( argv[ ++i ] ) );
+		else if( argument == "--millis" )
+			g_millis = true;
 		else if( rendered.count( argument ) || offline.count( argument ) )
 			checks.push_back( argument );
 		else
@@ -1651,6 +2542,32 @@ int main( int argc, char** argv )
 		for( const NamedParameter& p : listParameters( plugin ) )
 			std::printf( "%3u  %-16s  %-9s  %.4f    [%g..%g]\n", p.index, p.name.c_str(), kindName( p ), p.value, p.low, p.high );
 		return 0;
+	}
+
+	//--construct times the first construction in the process, so it runs
+	//alone, and it wants a log folder of its own: one that does not exist
+	//yet, with a quote in its name. Making it was the first constructor's job
+	//in the old plugin and is InitGL's now, and a shell-quoted mkdir fails on
+	//the quote.
+	if( std::find( checks.begin(), checks.end(), "--construct" ) != checks.end() )
+	{
+		if( checks.size() != 1 )
+		{
+			std::fprintf( stderr, "--construct times the first constructor in the process: run it alone\n" );
+			return 2;
+		}
+		if( std::getenv( "STENCIL_LOG_DIR" ) == nullptr )
+		{
+			const char* const tmp = std::getenv( "TMPDIR" );
+			std::string pattern   = std::string( tmp != nullptr && *tmp ? tmp : "/tmp" ) + "/sntest-log-XXXXXX";
+			std::vector< char > buffer( pattern.begin(), pattern.end() );
+			buffer.push_back( '\0' );
+			if( mkdtemp( buffer.data() ) != nullptr )
+			{
+				g_madeLogRoot = buffer.data();
+				setenv( "STENCIL_LOG_DIR", ( g_madeLogRoot + "/it's the log" ).c_str(), 1 );
+			}
+		}
 	}
 
 	if( !checks.empty() )
@@ -1706,6 +2623,14 @@ int main( int argc, char** argv )
 						runResize( width, height, perturb, false );
 					else if( check == "--negative" )
 						runNegative( width, height );
+					else if( check == "--redraw" )
+						runRedraw( width, height, false );
+					else if( check == "--still" )
+						runStill( width, height, false );
+					else if( check == "--glstate" )
+						runGlState( width, height, false );
+					else if( check == "--construct" )
+						runConstruct( width, height );
 				}
 				CGLSetCurrentContext( nullptr );
 				CGLDestroyContext( context );
@@ -1807,7 +2732,7 @@ int main( int argc, char** argv )
 				session.plugin.SetFloatParameter( a.index, valueAt( a.track, index, a.type ) );
 
 			session.uploadTopFirst( frame );
-			const bool ok = index != failRender && session.render();
+			const bool ok = index != failRender && session.renderAt( index );
 			if( !ok )
 			{
 				std::fprintf( stderr, "render failed at frame %d\n", index );
@@ -1847,7 +2772,7 @@ int main( int argc, char** argv )
 	if( !session.begin( width, height ) )
 		return finish( 1 );
 	for( int frame = 0; frame < frames; ++frame )
-		if( !session.render( image ) )
+		if( !session.renderAt( frame, image ) )
 			return finish( 1 );
 	const std::vector< unsigned char > pixels = session.readBackTopFirst();
 	session.end();

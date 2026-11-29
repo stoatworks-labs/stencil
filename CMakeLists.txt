@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 
 project(Stencil
-    VERSION 0.1.0
+    VERSION 0.1.1
     LANGUAGES CXX
 )
 
@@ -70,6 +70,7 @@ add_library(stencil_core OBJECT
     source/StoatworksAboutParams.h
     source/Diag.h
     source/Diag.cpp
+    source/GLState.h
     source/Controls.h
     source/Controls.cpp
     source/Bridge.h
@@ -84,12 +85,21 @@ add_library(stencil_core OBJECT
     source/Shaders.cpp
     source/Stencil.h
     source/Stencil.cpp
+    source/ArenaPresets.h
+    source/ArenaPresets.cpp
 )
 
 target_include_directories(stencil_core PUBLIC source)
 target_link_libraries(stencil_core PUBLIC ffgl::sdk)
 target_compile_definitions(stencil_core PUBLIC STENCIL_VERSION="${PROJECT_VERSION}")
 set_target_properties(stencil_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Arena-native presets (presets/arena/**.xml, built by arena_presets.py),
+# written into Resolume's preset folder on first load under a ledger keyed by
+# SN01. See source/ArenaPresets.h.
+# Anywhere but Resolume it writes nothing.
+include(cmake/ArenaPresets.cmake)
+arena_presets_embed(stencil_core "${CMAKE_CURRENT_SOURCE_DIR}/presets/arena" SN01)
 
 find_package(Threads REQUIRED)
 target_link_libraries(stencil_core PUBLIC Threads::Threads)

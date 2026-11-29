@@ -1,0 +1,133 @@
+{
+  "SW Stencil": {
+    "uid": "SN01",
+    "kind": "effect",
+    "harvested_from": "Arena 7.29.0",
+    "params": [
+      {
+        "name": "Opacity",
+        "type": "kept"
+      },
+      {
+        "name": "Layers",
+        "type": "range",
+        "min": 1.0,
+        "max": 4.0,
+        "default": 2.0
+      },
+      {
+        "name": "Threshold",
+        "type": "kept"
+      },
+      {
+        "name": "Invert",
+        "type": "kept"
+      },
+      {
+        "name": "Smooth",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.30000001192092896
+      },
+      {
+        "name": "Bridge Width",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.5372435450553894
+      },
+      {
+        "name": "Min Island",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.23999999463558197
+      },
+      {
+        "name": "Distance",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.15000000596046448
+      },
+      {
+        "name": "Pressure",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.5600000023841858
+      },
+      {
+        "name": "Lift",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.30000001192092896
+      },
+      {
+        "name": "Drips",
+        "type": "range",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.4000000059604645
+      },
+      {
+        "name": "Palette",
+        "type": "choice",
+        "options": [
+          "Mono",
+          "Street",
+          "Sepia",
+          "Pop",
+          "Cool"
+        ],
+        "default": "Mono",
+        "values": [
+          0.0,
+          1.0,
+          2.0,
+          3.0,
+          4.0
+        ],
+        "default_value": 0.0
+      },
+      {
+        "name": "Layer Colours",
+        "type": "choice",
+        "options": [
+          "Palette",
+          "From Clip"
+        ],
+        "default": "Palette",
+        "values": [
+          0.0,
+          1.0
+        ],
+        "default_value": 0.0
+      },
+      {
+        "name": "Wall",
+        "type": "choice",
+        "options": [
+          "Clip",
+          "Brick",
+          "Concrete",
+          "Plain"
+        ],
+        "default": "Concrete",
+        "values": [
+          0.0,
+          1.0,
+          2.0,
+          3.0
+        ],
+        "default_value": 2.0
+      },
+      {
+        "name": "Mix",
+        "type": "kept"
+      }
+    ]
+  }
+}

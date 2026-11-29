@@ -1,7 +1,10 @@
 #include "Stencil.h"
 
+#include "ArenaPresets.h"
+
 #include "Controls.h"
 #include "Diag.h"
+#include "GLState.h"
 #include "Palette.h"
 #include "Shaders.h"
 #include "Spray.h"
@@ -9,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 using namespace ffglex;
@@ -55,6 +59,17 @@ int tapsFor( float sigma )
 /// Sigma of the Gaussian whose edge profile has the disc's 25-75% width:
 /// the disc's is 0.80794 R, a Gaussian's 2 x 0.67449 sigma.
 constexpr double kGaussianForDisc = 0.80794 / ( 2.0 * 0.67449 );
+
+/// A draw whose host time moved by less than this is the same instant drawn
+/// again: Resolume draws each instant two or more times (preview, output,
+/// thumbnails) with SetTime repeating the same time. More than kMaxRepeats in
+/// a row is not a repeat but a stopped clock, and every draw counts again so
+/// the stencil never freezes on a host whose clock stands still. The fleet's
+/// numbers. Judged on the host's time as it comes, in whatever unit: a
+/// repeat moves by exactly nothing in milliseconds or in seconds, and a new
+/// frame by 16.7 or by 0.0167, either way far past this.
+constexpr double kRepeatSeconds = 0.0005;
+constexpr int kMaxRepeats       = 8;
 } // namespace
 
 int Stencil::LatticeScale( int height )
@@ -63,14 +78,29 @@ int Stencil::LatticeScale( int height )
 }
 
 //---------------------------------------------------------------------------
+namespace
+{
+// The preset installer logs once, from the first constructor in Resolume, which
+// can come before InitGL has opened the log: open it here (idempotent, and
+// mkdir(2) rather than a shell) rather than lose the line.
+void presetLog( const std::string& message )
+{
+	stencil::diag::init();
+	stencil::diag::info( message );
+}
+} // namespace
+
 Stencil::Stencil()
 {
 	SetMinInputs( 1 );
 	SetMaxInputs( 1 );
 
 	//Nothing here moves with time: the stencil is a function of the picture
-	//and of last frame's bridges, and the drips are static.
-	SetTimeSupported( false );
+	//and of last frame's bridges, and the drips are static. The host's time
+	//is asked for only to tell a new instant from the same one drawn again
+	//(ProcessOpenGL), which must not cut the stencil again, nor move last
+	//frame's bridges on.
+	SetTimeSupported( true );
 
 	//---------------------------------------------------------------------
 	// Defaults, chosen on Resolume's demo clips: two layers of the Mono cans
@@ -137,9 +167,13 @@ Stencil::Stencil()
 	for( FFUInt32 i = PT_ABOUT_FIRST; i < PT_COUNT; ++i )
 		SetParamGroup( i, "About" );
 
+	//No diag::init() here: it is InitGL's. A constructor must take
+	//microseconds and touch no file (Diag.h).
 	FFGLLog::LogToHost( "Created Stencil effect" );
 
-	diag::init();
+	// Resolume's own preset menu: write the bundled presets into its preset
+	// folder before Arena reads it. Once per process; nothing outside Resolume.
+	stoatworks::arena_presets::installBundled( &presetLog );
 }
 
 //---------------------------------------------------------------------------
@@ -177,6 +211,11 @@ bool Stencil::compileAll()
 
 FFResult Stencil::InitGL( const FFGLViewportStruct* vp )
 {
+	//The quad's scoped bindings leave the vertex array and the array buffer
+	//at 0; the host gets its own back on the way out, whichever way that is.
+	HostGLState hostState;
+
+	diag::init();//once per process; makes the log folder, with mkdir(2)
 	diag::info( std::string( "GL vendor=" ) + glStringOrUnknown( GL_VENDOR ) + " renderer="
 	            + glStringOrUnknown( GL_RENDERER ) + " version=" + glStringOrUnknown( GL_VERSION ) );
 
@@ -190,9 +229,19 @@ FFResult Stencil::InitGL( const FFGLViewportStruct* vp )
 		h.clear();
 	lastWidth = lastHeight = 0;
 	tapRadius              = -1.0;
+	haveFrame              = false;
+	lastDrawTime           = -1.0;
+	repeatRun              = 0;
+	cutSettled             = false;
 
 	diag::info( "initialised" );
 	return CFFGLPlugin::InitGL( vp );
+}
+
+FFResult Stencil::SetTime( double time )
+{
+	hostTimeSeen = true;
+	return CFFGLPlugin::SetTime( time );
 }
 
 //---------------------------------------------------------------------------
@@ -292,10 +341,47 @@ FFResult Stencil::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	const int width  = static_cast< int >( input.Width );
 	const int height = static_cast< int >( input.Height );
 
-	//ScopedFBOBinding restores the framebuffer binding and only that; the
-	//host's viewport is read now and put back before the composite.
-	GLint hostViewport[ 4 ] = { 0, 0, 0, 0 };
-	glGetIntegerv( GL_VIEWPORT, hostViewport );
+	//Everything of the host's this call touches, saved now and put back on
+	//every way out; and blending, depth, scissor and culling off while the
+	//passes draw (GLState.h). Its viewport is the host's own, read before
+	//anything here changes it, and put back before the composite.
+	HostGLState hostState;
+	const GLint* const hostViewport = hostState.viewport;
+
+	//---------------------------------------------------------------------
+	// The same instant again. Resolume draws each instant two or more times
+	// (preview, output, thumbnails) with SetTime repeating the same time.
+	// Every draw used to read the tone back, cut every layer afresh (a flood
+	// and its readback a pass, the cutter on the CPU) and move last frame's
+	// bridges on to this draw's: two draws an instant cost two whole cuts
+	// (12.6 ms each at 1080p on the bench scene), and on a moving clip the
+	// second draw's bridges were chosen against the first's, not last
+	// instant's. A repeat composites the frame as it stands and changes
+	// nothing; lastDrawTime stays put. Only at the size the frame was made
+	// at: a draw at another size is a frame of its own.
+	//---------------------------------------------------------------------
+	if( hostTimeSeen && haveFrame && lastDrawTime >= 0.0 && width == frame.width && height == frame.height )
+	{
+		const double moved = hostTime - lastDrawTime;
+		if( moved >= 0.0 && moved < kRepeatSeconds )
+		{
+			if( ++repeatRun <= kMaxRepeats )
+			{
+				composite( pGL->HostFBO, input, hostViewport );
+				return FF_SUCCESS;
+			}
+			//More than kMaxRepeats in a row: the clock has stopped, not
+			//repeated. Fall through and count this draw.
+		}
+		else
+			repeatRun = 0;
+	}
+	else
+		repeatRun = 0;
+	if( hostTimeSeen )
+		lastDrawTime = hostTime;
+	haveFrame = false;//until this draw has finished one
+	++countedDraws;
 
 	const bool resized = lastWidth != 0 && ( lastWidth != width || lastHeight != height );
 	lastWidth          = width;
@@ -431,61 +517,33 @@ FFResult Stencil::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	settings.keepSlack     = kKeepSlack;
 	settings.keepRadius    = kKeepRadius;
 	settings.perturb       = perturb & 0xff;
-	const bridge::Flood gpu = [ this ]( const std::vector< uint32_t >& l, int w, int h, const bridge::Region& r,
-	                                    std::vector< uint32_t >& s ) {
-		return flood( l, w, h, r, s );
-	};
 
-	cutValues.assign( static_cast< size_t >( lw ) * lh * 4, 0 );
-	for( int layer = 1; layer <= layers; ++layer )
+	//---------------------------------------------------------------------
+	// The cut is a function of the tone, the cut's controls and last
+	// frame's bridges, and nothing else. When the tone is the last cut's to
+	// the bit, the controls are the same, and that cut handed back exactly
+	// the bridges it was handed, cutting again would make the same cut: a
+	// still clip, a paused one, or a paint control nudged over either. So it
+	// is kept, the cut texture and all. Every draw used to cut afresh
+	// regardless: the floods and their readbacks and the cutter, 8 of 12.6
+	// ms at 1080p on the bench scene, for the same stencil every frame.
+	//---------------------------------------------------------------------
+	const CutKey key{ lw, lh, layers, settings.perturb, threshold, settings.width, settings.minIslandArea, record };
+	if( resized )
+		cutSettled = false;//a resize may have cleared the bridges (kPerturbResizeClears)
+	const bool reuseCut = reuse && cutSettled && key == cutKey && cutTone.size() == toneValues.size()
+	                      && std::memcmp( cutTone.data(), toneValues.data(), toneValues.size() * sizeof( float ) ) == 0;
+	if( reuseCut )
 	{
-		const float cutAt       = controls::LayerThreshold( threshold, layer, layers );
-		bridge::Grid& grid      = grids[ layer - 1 ];
-		grid.width              = gw;
-		grid.height             = gh;
-		grid.cells.assign( static_cast< size_t >( gw ) * gh, bridge::kSheet );
-		for( int y = 0; y < lh; ++y )
-			for( int x = 0; x < lw; ++x )
-				if( toneValues[ static_cast< size_t >( y ) * lw + x ] < cutAt )
-					grid.at( x + 1, y + 1 ) = bridge::kHole;
-
-		//Last frame's bridges, from 0..1 of the lattice into this grid.
-		std::vector< bridge::Bridge > kept;
-		for( const Kept& old : history[ layer - 1 ] )
-		{
-			bridge::Bridge b;
-			b.ax = static_cast< int >( std::floor( old.ax * lw ) ) + 1;
-			b.ay = static_cast< int >( std::floor( old.ay * lh ) ) + 1;
-			b.bx = static_cast< int >( std::floor( old.bx * lw ) ) + 1;
-			b.by = static_cast< int >( std::floor( old.by * lh ) ) + 1;
-			kept.push_back( b );
-		}
-
-		results[ layer - 1 ] = bridge::Cut( grid, settings, kept, gpu, record );
-		const bridge::Result& r = results[ layer - 1 ];
-		t.flood += r.floodMillis;
-		t.cutter += r.cpuMillis;
-		t.passes = std::max( t.passes, r.passes );
-
-		history[ layer - 1 ].clear();
-		for( const bridge::Bridge& b : r.bridges )
-			history[ layer - 1 ].push_back( { ( b.ax - 1 + 0.5 ) / lw, ( b.ay - 1 + 0.5 ) / lh, ( b.bx - 1 + 0.5 ) / lw,
-			                                   ( b.by - 1 + 0.5 ) / lh } );
-
-		for( int y = 0; y < lh; ++y )
-			for( int x = 0; x < lw; ++x )
-			{
-				const uint8_t c = grid.at( x + 1, y + 1 );
-				cutValues[ ( static_cast< size_t >( y ) * lw + x ) * 4 + static_cast< size_t >( layer - 1 ) ]
-					= c == bridge::kHole ? 255 : ( c == bridge::kBridge ? 128 : 0 );
-			}
+		for( int layer = 1; layer <= layers; ++layer )
+			t.passes = std::max( t.passes, results[ layer - 1 ].passes );
 	}
-	for( int layer = layers + 1; layer <= controls::kMaxLayers; ++layer )
+	else
 	{
-		results[ layer - 1 ] = bridge::Result{};
-		history[ layer - 1 ].clear();
+		cutLayers( layers, threshold, settings, lw, lh, t );
+		cutKey = key;
+		cutTone = toneValues;
 	}
-	cut.Upload( cutValues.data() );
 
 	//---------------------------------------------------------------------
 	// The inks: the palette's, or the clip's own mean colour over each
@@ -589,9 +647,106 @@ FFResult Stencil::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	//---------------------------------------------------------------------
 	// 8. the composite, straight to the host.
 	//---------------------------------------------------------------------
-	glBindFramebuffer( GL_FRAMEBUFFER, pGL->HostFBO );
+	frame.width  = width;
+	frame.height = height;
+	frame.layers = layers;
+	frame.wall   = wall;
+	frame.mix    = std::clamp( params[ PT_MIX ], 0.0f, 1.0f );
+	composite( pGL->HostFBO, input, hostViewport );
+	haveFrame = true;
+
+	if( timing )
+		glFinish();
+	t.paint   = millisSince( stage );
+	timingNow = t;
+	return FF_SUCCESS;
+}
+
+//---------------------------------------------------------------------------
+// 3, 4. the cutter, a layer at a time: threshold, drop the specks, bridge
+// the islands (the flood on the GPU, the rest on the CPU); last frame's
+// bridges handed in and this frame's kept; the cut uploaded.
+//---------------------------------------------------------------------------
+void Stencil::cutLayers( int layers, float threshold, const bridge::Settings& settings, int lw, int lh, Timing& t )
+{
+	const int gw = lw + 2, gh = lh + 2;
+	const bridge::Flood gpu = [ this ]( const std::vector< uint32_t >& l, int w, int h, const bridge::Region& r,
+	                                    std::vector< uint32_t >& s ) {
+		return flood( l, w, h, r, s );
+	};
+
+	++cuts;
+	bool settled = true;
+	cutValues.assign( static_cast< size_t >( lw ) * lh * 4, 0 );
+	for( int layer = 1; layer <= layers; ++layer )
+	{
+		const float cutAt  = controls::LayerThreshold( threshold, layer, layers );
+		bridge::Grid& grid = grids[ layer - 1 ];
+		grid.width         = gw;
+		grid.height        = gh;
+		grid.cells.assign( static_cast< size_t >( gw ) * gh, bridge::kSheet );
+		for( int y = 0; y < lh; ++y )
+			for( int x = 0; x < lw; ++x )
+				if( toneValues[ static_cast< size_t >( y ) * lw + x ] < cutAt )
+					grid.at( x + 1, y + 1 ) = bridge::kHole;
+
+		//Last frame's bridges, from 0..1 of the lattice into this grid.
+		std::vector< bridge::Bridge > kept;
+		for( const Kept& old : history[ layer - 1 ] )
+		{
+			bridge::Bridge b;
+			b.ax = static_cast< int >( std::floor( old.ax * lw ) ) + 1;
+			b.ay = static_cast< int >( std::floor( old.ay * lh ) ) + 1;
+			b.bx = static_cast< int >( std::floor( old.bx * lw ) ) + 1;
+			b.by = static_cast< int >( std::floor( old.by * lh ) ) + 1;
+			kept.push_back( b );
+		}
+
+		results[ layer - 1 ] = bridge::Cut( grid, settings, kept, gpu, record );
+		const bridge::Result& r = results[ layer - 1 ];
+		t.flood += r.floodMillis;
+		t.cutter += r.cpuMillis;
+		t.passes = std::max( t.passes, r.passes );
+
+		//This frame's bridges are next frame's history. When they are the
+		//very bridges this cut was handed, the cut has settled: the same
+		//tone would be cut the same way again.
+		keptBefore.swap( history[ layer - 1 ] );
+		history[ layer - 1 ].clear();
+		for( const bridge::Bridge& b : r.bridges )
+			history[ layer - 1 ].push_back( { ( b.ax - 1 + 0.5 ) / lw, ( b.ay - 1 + 0.5 ) / lh, ( b.bx - 1 + 0.5 ) / lw,
+			                                   ( b.by - 1 + 0.5 ) / lh } );
+		settled = settled && history[ layer - 1 ] == keptBefore;
+
+		for( int y = 0; y < lh; ++y )
+			for( int x = 0; x < lw; ++x )
+			{
+				const uint8_t c = grid.at( x + 1, y + 1 );
+				cutValues[ ( static_cast< size_t >( y ) * lw + x ) * 4 + static_cast< size_t >( layer - 1 ) ]
+					= c == bridge::kHole ? 255 : ( c == bridge::kBridge ? 128 : 0 );
+			}
+	}
+	for( int layer = layers + 1; layer <= controls::kMaxLayers; ++layer )
+	{
+		results[ layer - 1 ] = bridge::Result{};
+		history[ layer - 1 ].clear();
+	}
+	cut.Upload( cutValues.data() );
+	cutSettled = settled;
+}
+
+//---------------------------------------------------------------------------
+// 8. the composite: the wall, then each layer's ink over it, lightest first,
+// bilinear from the lattice; Mix. Everything it reads but the input is the
+// frame's (`frame`, the lattice, the inks), so a repeat of the instant draws
+// exactly what its first draw did.
+//---------------------------------------------------------------------------
+void Stencil::composite( GLuint hostFBO, const FFGLTextureStruct& input, const GLint* hostViewport )
+{
+	glBindFramebuffer( GL_FRAMEBUFFER, hostFBO );
 	glViewport( hostViewport[ 0 ], hostViewport[ 1 ], hostViewport[ 2 ], hostViewport[ 3 ] );
 
+	const int k                   = latticeScale;
 	const FFGLTexCoords maxCoords = GetMaxGLTexCoords( input );
 	glUseProgram( compositeShader.GetGLID() );
 	bindTexture( 0, input.Handle );
@@ -602,31 +757,24 @@ FFResult Stencil::ProcessOpenGL( ProcessOpenGLStruct* pGL )
 	compositeShader.Set( "MaxUV", maxCoords.s, maxCoords.t );
 	//The job's 0..1 on the lattice's: an odd raster's last texel overhangs
 	//the frame.
-	compositeShader.Set( "LatticeUV", static_cast< float >( width ) / static_cast< float >( k * lw ),
-	                     static_cast< float >( height ) / static_cast< float >( k * lh ) );
-	compositeShader.Set( "Layers", layers );
+	compositeShader.Set( "LatticeUV", static_cast< float >( frame.width ) / static_cast< float >( k * latticeWidth ),
+	                     static_cast< float >( frame.height ) / static_cast< float >( k * latticeHeight ) );
+	compositeShader.Set( "Layers", frame.layers );
 	glUniform3fv( compositeShader.FindUniform( "Ink" ), 4, &inks[ 0 ][ 0 ] );
 	compositeShader.Set( "Order", ( perturb & kPerturbLightOverDark ) ? 1 : 0 );
-	compositeShader.Set( "Wall", wall );
+	compositeShader.Set( "Wall", frame.wall );
 	compositeShader.Set( "PlainWall", palette::kPlainWall.r, palette::kPlainWall.g, palette::kPlainWall.b );
-	compositeShader.Set( "OutSize", static_cast< float >( width ), static_cast< float >( height ) );
-	compositeShader.Set( "MixAmount", std::clamp( params[ PT_MIX ], 0.0f, 1.0f ) );
+	compositeShader.Set( "OutSize", static_cast< float >( frame.width ), static_cast< float >( frame.height ) );
+	compositeShader.Set( "MixAmount", frame.mix );
 	quad.Draw();
-
-	for( int unit = 2; unit >= 0; --unit )
-		bindTexture( unit, 0 );
-	glUseProgram( 0 );
-
-	if( timing )
-		glFinish();
-	t.paint   = millisSince( stage );
-	timingNow = t;
-	return FF_SUCCESS;
+	//The host's units, program and the rest come back with HostGLState.
 }
 
 //---------------------------------------------------------------------------
 FFResult Stencil::DeInitGL()
 {
+	HostGLState hostState;
+
 	detectShader.FreeGLResources();
 	blurShader.FreeGLResources();
 	seedShader.FreeGLResources();
@@ -639,7 +787,9 @@ FFResult Stencil::DeInitGL()
 	for( PassBuffer* b : { &tone[ 0 ], &tone[ 1 ], &labels, &seeds[ 0 ], &seeds[ 1 ], &seconds, &cut, &taps, &sprayed, &creep[ 0 ],
 	                       &creep[ 1 ], &coverage } )
 		b->Destroy();
-	tapRadius = -1.0;
+	tapRadius  = -1.0;
+	haveFrame  = false;
+	cutSettled = false;
 	return FF_SUCCESS;
 }
 
@@ -694,6 +844,11 @@ void Stencil::SetRecordForTest( bool on )
 void Stencil::SetTimingForTest( bool on )
 {
 	timing = on;
+}
+
+void Stencil::SetReuseForTest( bool on )
+{
+	reuse = on;
 }
 
 bool Stencil::ReadCoverageForTest( std::vector< float >& out, int& width, int& height )

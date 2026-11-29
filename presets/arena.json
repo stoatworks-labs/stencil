@@ -1,0 +1,110 @@
+{
+  "SW Stencil": {
+    "kind": "effect",
+    "uid": "SN01",
+    "keep": [
+      "Threshold",
+      "Invert",
+      "Mix",
+      "Opacity"
+    ],
+    "presets": [
+      {
+        "name": "Street Brick",
+        "params": {
+          "Layers": 3,
+          "Smooth": 0.3,
+          "Bridge Width": 0.537,
+          "Min Island": 0.24,
+          "Distance": 0.15,
+          "Pressure": 0.56,
+          "Lift": 0.3,
+          "Drips": 0.4,
+          "Palette": "Street",
+          "Layer Colours": "Palette",
+          "Wall": "Brick"
+        }
+      },
+      {
+        "name": "Clean Cut",
+        "params": {
+          "Layers": 1,
+          "Smooth": 0.3,
+          "Bridge Width": 0.537,
+          "Min Island": 0.24,
+          "Distance": 0.05,
+          "Pressure": 0.42,
+          "Lift": 0.0,
+          "Drips": 0.0,
+          "Palette": "Mono",
+          "Layer Colours": "Palette",
+          "Wall": "Plain"
+        }
+      },
+      {
+        "name": "Pop Poster",
+        "params": {
+          "Layers": 4,
+          "Smooth": 0.5,
+          "Bridge Width": 0.367,
+          "Min Island": 0.4,
+          "Distance": 0.1,
+          "Pressure": 0.42,
+          "Lift": 0.1,
+          "Drips": 0.0,
+          "Palette": "Pop",
+          "Layer Colours": "Palette",
+          "Wall": "Plain"
+        }
+      },
+      {
+        "name": "Weathered Sepia",
+        "params": {
+          "Layers": 2,
+          "Smooth": 0.5,
+          "Bridge Width": 0.769,
+          "Min Island": 0.4,
+          "Distance": 0.4,
+          "Pressure": 0.7,
+          "Lift": 0.8,
+          "Drips": 0.7,
+          "Palette": "Sepia",
+          "Layer Colours": "Palette",
+          "Wall": "Concrete"
+        }
+      },
+      {
+        "name": "On the Clip",
+        "params": {
+          "Layers": 2,
+          "Smooth": 0.3,
+          "Bridge Width": 0.537,
+          "Min Island": 0.24,
+          "Distance": 0.15,
+          "Pressure": 0.42,
+          "Lift": 0.2,
+          "Drips": 0.0,
+          "Palette": "Mono",
+          "Layer Colours": "From Clip",
+          "Wall": "Clip"
+        }
+      },
+      {
+        "name": "Cool Concrete",
+        "params": {
+          "Layers": 3,
+          "Smooth": 0.3,
+          "Bridge Width": 0.537,
+          "Min Island": 0.24,
+          "Distance": 0.15,
+          "Pressure": 0.56,
+          "Lift": 0.3,
+          "Drips": 0.4,
+          "Palette": "Cool",
+          "Layer Colours": "Palette",
+          "Wall": "Concrete"
+        }
+      }
+    ]
+  }
+}

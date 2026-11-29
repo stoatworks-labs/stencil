@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<Preset name="Weathered Sepia" uniqueId="SN01" className="SW Stencil">
+  <versionInfo name="Resolume Arena" majorVersion="7" minorVersion="29" microVersion="0" revision="33052"/>
+  <RenderPass name="SW Stencil" type="DryWetEffect" uniqueTypeId="SN01" uniqueId="2094284106556" baseType="DryWetEffect">
+    <Params name="Params">
+    </Params>
+    <RenderPass name="SW Stencil" type="FFGLEffect" uniqueTypeId="SN01" uniqueId="3589288741372" baseType="Effect" dwType="Effect">
+      <Params name="Params">
+        <ParamRange name="Layers" T="DOUBLE" default="2" value="2">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Smooth" T="DOUBLE" default="0.30000001192092896" value="0.5">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Bridge Width" T="DOUBLE" default="0.5372435450553894" value="0.769">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Min Island" T="DOUBLE" default="0.23999999463558197" value="0.4">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Distance" T="DOUBLE" default="0.15000000596046448" value="0.4">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Pressure" T="DOUBLE" default="0.5600000023841858" value="0.7">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Lift" T="DOUBLE" default="0.30000001192092896" value="0.8">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamRange name="Drips" T="DOUBLE" default="0.4000000059604645" value="0.7">
+          <PhaseSourceStatic name="PhaseSourceStatic"/>
+        </ParamRange>
+        <ParamChoice name="Palette" T="FLOAT" default="0" value="2" storeChoices="0"/>
+        <ParamChoice name="Layer Colours" T="FLOAT" default="0" value="0" storeChoices="0"/>
+        <ParamChoice name="Wall" T="FLOAT" default="2" value="2" storeChoices="0"/>
+      </Params>
+      <FFGLPlugin name="FFGLPlugin" uniqueId="SN01"/>
+    </RenderPass>
+  </RenderPass>
+</Preset>

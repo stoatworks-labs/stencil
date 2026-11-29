@@ -17,11 +17,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace harness
 {
+/// Every frame drawn this many times at the same host time (`--repeat N`),
+/// as Resolume draws its preview, its output and its thumbnails.
+inline int g_repeat = 1;
+/// The host's clock in milliseconds from far in (`--millis`), as Resolume
+/// sends it, rather than seconds from 0.
+inline bool g_millis = false;
+/// Set by createContext when the context is Apple's software renderer
+/// (asked for, or the fallback on a Mac with no GPU, which is CI's).
+inline bool g_softwareRenderer = false;
+/// What two renders of the same frames may differ by, value for value, in a
+/// check that compares two runs (--redraw, --still, --glstate): nothing on a
+/// GPU, and 2^-20 on the software renderer, which is not repeatable at the
+/// last bit -- it rewrites a shader once it is warm, so two runs of the same
+/// frames, the first in a process, differed by 2^-24 in a few values of
+/// their first frames. 2^-20 is 16 times that, and a hundred thousand times
+/// under a moved bridge.
+inline float pictureTolerance()
+{
+	return g_softwareRenderer ? 1.0f / 1048576.0f : 0.0f;
+}
+
 //---------------------------------------------------------------------------
 // A PNG writer. zlib ships with the OS.
 //---------------------------------------------------------------------------
@@ -162,6 +184,8 @@ inline CGLContextObj createContext()
 	if( error != kCGLNoError )
 		return nullptr;
 	CGLSetCurrentContext( context );
+	const char* const name = reinterpret_cast< const char* >( glGetString( GL_RENDERER ) );
+	g_softwareRenderer     = name != nullptr && std::strstr( name, "Software" ) != nullptr;
 	return context;
 }
 
@@ -310,6 +334,20 @@ struct Session
 	/// The physics checks read float so their tolerances can be derived.
 	bool floatOutput = true;
 
+	/// The clock renderAt() sends, as a host does when the plugin says it
+	/// takes one: ( hostOrigin + frame / fps ) x hostUnit -- 1000 and from
+	/// 88,113.55 s in for milliseconds, as Arena 7.29 on a Mac sent a minute
+	/// after launch. Each frame is drawn `repeat` times at that one time.
+	double fps        = 60.0;
+	double hostUnit   = g_millis ? 1000.0 : 1.0;
+	double hostOrigin = g_millis ? 88113.55 : 0.0;
+	int repeat        = g_repeat;
+
+	/// Run around each ProcessOpenGL, after the output is bound and cleared:
+	/// `--glstate` dirties the host's state in one and reads it in the other.
+	std::function< void() > beforeProcess;
+	std::function< void() > afterProcess;
+
 	GLuint sourceTexture = 0;
 	GLuint outputTexture = 0;
 	GLuint outputFBO     = 0;
@@ -386,6 +424,38 @@ struct Session
 	{
 		upload( image );
 		return render();
+	}
+
+	/// Frame `frame` as a host draws it: SetTime (only if the plugin says it
+	/// takes the time, as a host asks FF_CAP_SET_TIME), then the draw,
+	/// `repeat` times over at that same time.
+	bool renderAt( int frame )
+	{
+		const double time = ( hostOrigin + static_cast< double >( frame ) / fps ) * hostUnit;
+		bool ok           = true;
+		for( int draw = 0; draw < std::max( 1, repeat ) && ok; ++draw )
+		{
+			if( plugin.IsTimeSupported() )
+				plugin.SetTime( time );
+			glBindFramebuffer( GL_FRAMEBUFFER, outputFBO );
+			glViewport( 0, 0, width, height );
+			glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+			glClear( GL_COLOR_BUFFER_BIT );
+			if( beforeProcess )
+				beforeProcess();
+			ok = plugin.ProcessOpenGL( &process ) == FF_SUCCESS;
+			if( afterProcess )
+				afterProcess();
+		}
+		if( !ok )
+			std::fprintf( stderr, "ProcessOpenGL failed on frame %d\n", frame );
+		return ok;
+	}
+
+	bool renderAt( int frame, const Image& image )
+	{
+		upload( image );
+		return renderAt( frame );
 	}
 
 	void upload( const Image& image )
