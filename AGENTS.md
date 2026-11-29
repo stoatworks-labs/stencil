@@ -11,8 +11,11 @@ tell anybody this works.
 Spray paint through a cut stencil, as an FFGL 2.1 effect (`SN01`, shown as `SW Stencil`)
 for Resolume Arena and Avenue. C++17 + GLSL 4.10, CMake, universal macOS `.bundle` and a
 Windows `.dll`. MIT, at `github.com/stoatworks-labs/stencil`. **Released at v0.1.0 on
-2026-09-25**; registered on the site, with a user guide, a browser demo and a video. Never
-loaded into Resolume on macOS; on Windows it passes the fleet's Arena gate (below).
+2026-09-25**; registered on the site, with a user guide, a browser demo and a video.
+**v0.1.1** adds six Arena-native presets (below) and the fixes under "Resolume's habits,
+found for v0.1.1" in the traps. On macOS Resolume has only driven it through its REST API
+(Arena 7.29: the presets listed, recalled and drawn as stills); on Windows v0.1.0 passes
+the fleet's Arena gate (below), and v0.1.1 on Windows: WINDOWS_PENDING.
 
 Built 2026-09-25 in one session (tranche five; Allan picked the idea) from
 `specs/SPEC-stencil.md` with `BRIEF.md` and `BRIEF-ADDENDUM.md`: toolpath for the jump
@@ -86,9 +89,13 @@ deep took 3 passes, squares in squares three deep took 1, 22 random blobs 1 deep
 | `source/Palette.{h,cpp}` | Five palettes of four cans, the plain wall. Data. |
 | `source/Shaders.{h,cpp}` | The nine shaders: vertex, detect, blur, seed, flood, second, spray, settle, composite. |
 | `source/PassBuffer.*` | toolpath's: any format including RGBA32UI and R32UI, no depth, `Upload()`. |
-| `source/Stencil.{h,cpp}` | The plugin: parameters, the lattice, the GPU flood the cutter calls, the kept bridges, the passes, the test hooks. |
-| `source/Diag.{h,cpp}` | A log file, for the shader that will not compile. |
-| `tools/sntest/Harness.h` | PNG, CGL (with `SNTEST_RENDERER=software`), parameters by name, the Session. |
+| `source/Stencil.{h,cpp}` | The plugin: parameters, the lattice, the GPU flood the cutter calls, the kept bridges, the passes, the test hooks. From v0.1.1 the repeat guard (`SetTime`, `kRepeatSeconds`, `kMaxRepeats`), the kept cut (`CutKey`, `cutSettled`), `cutLayers()` and `composite()`. |
+| `source/GLState.h` | `HostGLState`: the host's GL state saved on entry to InitGL, ProcessOpenGL and DeInitGL and put back on every return; blend, depth, scissor and cull off, no pixel buffer bound and row lengths 0 for the passes meanwhile. |
+| `source/ArenaPresets.{h,cpp}` | The fleet kit's installer, vendored: Resolume's preset folder, once per process, only inside Arena or Avenue. |
+| `presets/arena.json` | The six Arena presets, written by hand (there is no Preset control to generate them from). |
+| `presets/arena/` | The preset XML, built by the kit from `arena.json`, committed, compiled in by `cmake/ArenaPresets.cmake` (`arena_presets_embed(stencil_core … SN01)`). |
+| `source/Diag.{h,cpp}` | A log file, for the shader that will not compile. Opened by InitGL (or the preset installer's logger), never by the constructor; the folder made with mkdir(2). |
+| `tools/sntest/Harness.h` | PNG, CGL (with `SNTEST_RENDERER=software`), parameters by name, the Session. From v0.1.1 `Session::renderAt` (SetTime first, if the plugin takes time, then the draw `repeat` times; seconds from 0 or ms from 88,113.55 s), `beforeProcess`/`afterProcess` hooks, `g_softwareRenderer` and `pictureTolerance()`. |
 | `tools/sntest/Reference.h` | The harness's own geometry: flood-fill labelling, nesting depth, Felzenszwalb–Huttenlocher EDT, brute-force closest pairs. |
 | `tools/sntest/Fixtures.h` | Letters, nested rings, squares in squares, blobs, rings, diamond, edge, ramp; on the lattice or antialiased; `PanCache`. |
 | `tools/sntest/main.cpp` | The checks, `--bench`, `--pipe`, `--dump-shaders`. |
@@ -194,12 +201,84 @@ nothing got bridged, which shows the harness runs the flood but not much else. T
 mutation recorded below is subtler and was caught only by the checks that read the
 painted output.
 
+### Resolume's habits, found for v0.1.1
+
+Each was a real defect, and each has a check that fails on v0.1.0's code: `--redraw` 7 of
+10 at both rasters, `--still` 6 of 12, `--glstate` 16 of 26 at both rasters, `--construct`
+2 of 3, and verify's `repeat` step 9 of 30 frames. With the software renderer's 2⁻²⁰
+tolerance forced on the GPU the old code still fails 7/10, 6/12 and 16/26, so the
+tolerance hides nothing.
+
+**☠️ The cutter is not idempotent, and Resolume draws every instant more than once.**
+Resolume draws an instant for its preview, its output and its thumbnails, with SetTime
+repeating the same time. v0.1.0 took no time (`SetTimeSupported( false )`), so it could not
+tell: every draw read the tone back, cut every layer, and handed its bridges on as "last
+frame's" to the next draw. Cut again against the bridges the last cut made, the same tone
+does not give the same bridges on the nested rings at the defaults: `--redraw` found 37 of
+40 frames of a slow pan differing from the same pan drawn once (35 of 40 at 720p), and 120
+cuts for 40 instants. The letters on one layer happened to come out the same, so one
+fixture alone would not have shown it. **A repeat must only composite**: a draw within
+`kRepeatSeconds` (0.0005, in the host's raw units: a repeat moves by exactly 0 in either
+unit, a new frame by 16.7 or 0.0167) of the last counted draw's time, at the same size, is
+`composite()` and nothing else, and `lastDrawTime` stays put. Past `kMaxRepeats` (8) in a
+row it is a stopped clock, and every draw counts again. A draw at another size is a frame
+of its own.
+
+**☠️ A kept cut needs the last cut to have handed back the bridges it was handed.** v0.1.0
+cut a still on every frame, and a clip under paint controls too (`--still`: 10 cuts in 10
+frames, 10 more as the paint controls moved). Keying the cut on the tone (bit for bit) and
+the cut's controls is not enough: the first cut of a still is handed no bridges, the second
+is handed the first's and may choose differently (above). So `cutSettled` is set only when
+a cut's bridges equal exactly the ones it was handed (`Kept::operator==` on the 0..1
+doubles), when the same tone and key would make the same cut again; only then is the cut
+kept. A still settles in 2 cuts on the bench scene and on the letters, and every picture and
+every bridge equals cutting afresh (`SetReuseForTest( false )`, the old way).
+
+**☠️ `render()` never calls SetTime.** Every check before v0.1.1 draws through
+`Session::render()`, which does not, so the repeat guard (`hostTimeSeen`) never engages
+there and those checks still cut every draw. `renderAt()` calls SetTime first, and only if
+`IsTimeSupported()`, as a host asks for FF_CAP_SET_TIME, then draws `repeat` times.
+Anything about repeats or the host's clock goes through `renderAt()`: `--redraw`,
+`--still`, `--glstate`, the bench's "2 draws" and "still", `--out` and `--pipe`.
+
+**☠️ Two runs' pictures differ at the last bit on Apple's software renderer.** It rewrites a
+shader once it is warm, so two runs of the same frames, the first in a process, differed by
+2⁻²⁴ in a few values of their first frames. `--redraw`, `--still` and `--glstate` compare
+two runs, so they compare to `pictureTolerance()`: 0 on a GPU, 2⁻²⁰ on the software
+renderer (sixteen times what was seen, and a hundred thousand times under a moved bridge).
+Any new check that compares two runs' pictures must use it.
+
+**☠️ The plugin left the host's GL state changed, and the host's reached the passes.**
+v0.1.0 left units 0–2 bound to nothing, unit 0 active, no program, no vertex array (every
+`quad.Draw()` goes through ffglex's `ScopedVAOBinding`, which **resets to 0 rather than
+restoring what was bound**), after InitGL no array buffer either, the pack and unpack
+alignments at 4, the clear colour at the last allocation's clear, and the host's read
+framebuffer replaced by its draw one (`glBindFramebuffer( GL_FRAMEBUFFER )` sets both). The
+other way, a host's blending, depth test, scissor or culling changed every value of the
+picture, and pixel-pack and -unpack buffers with row lengths made every frame fail (the
+readbacks and uploads become offsets into the host's buffers). **`HostGLState`
+(`GLState.h`) wraps InitGL, ProcessOpenGL and DeInitGL**: it saves all of that, sets what
+the passes assume, and puts the host's back on every return. `--glstate` dirties every item
+first and compares the state and the picture.
+
+**☠️ The constructor forked a shell.** `diag::init()` ran from the constructor and made the
+log folder with `std::system( "mkdir -p '<folder>'" )`: 3.2–5.1 ms at the first
+construction, and a quote anywhere in the path ended the shell's quoting, so no folder and
+nothing ever logged. Arena constructs every plugin at its startup scan, and builds one
+instance while it tears another down on another thread. **Never call `diag::init` from the
+constructor**: InitGL does, and the folder is made by mkdir(2). `--construct` times the
+process's FIRST construction, so it must run alone (main refuses otherwise): 10–22 µs now,
+against a 1 ms bound. Inside Arena or Avenue the constructor does touch the disk, once:
+`installBundled` writes the presets, and its logger (`presetLog`) calls `diag::init` itself
+so its line is not lost.
+
 ### Inherited from the fleet, and all still true here
 
-`ScopedFBOBinding` does not restore the viewport (the host's is captured first and put
-back before the composite); every `ffglex::Scoped*` clears to 0 on exit, so every
-allocation happens before this frame binds anything (the taps and every lattice and grid
-buffer are `Ensure`d at the top of `ProcessOpenGL`; nothing here uses a Scoped binding);
+`ScopedFBOBinding` does not restore the viewport (`HostGLState` captures the host's first,
+and it is put back before the composite); every `ffglex::Scoped*` clears to 0 on exit, so
+every allocation happens before this frame binds anything (the taps and every lattice and
+grid buffer are `Ensure`d at the top of `ProcessOpenGL`; nothing here uses a Scoped binding
+directly, but `quad.Draw()` does, inside ffglex: see `HostGLState` above);
 `FFGLFBO` cannot hold an integer texture, so `PassBuffer` is toolpath's; `SetParamInfo`
 clamps a STANDARD default into 0..1 (Layers is an integer, which is exempt); the core is
 an **OBJECT** library; `SetTextParameter` must return `FF_SUCCESS` for the About block;
@@ -207,18 +286,25 @@ an **OBJECT** library; `SetTextParameter` must return `FF_SUCCESS` for the About
 an option's range reads back 0..1; `packed`, `far` and `near` are checked for, and there
 is no `M_PI` (verify.sh greps for all four); randomness is integer hashing (PCG in the
 shaders, splitmix in the harness); SIGPIPE is ignored in `--pipe`. **Resolume's clock
-overflows a float** does not apply: nothing reads the clock (`SetTimeSupported( false )`).
-**A resize must not clear the state across frames**: the only state is last frame's
-bridges, kept in 0..1 of the lattice, and `--resize` checks it.
+overflows a float** applies from v0.1.1: the plugin takes the host's time
+(`SetTimeSupported( true )`), keeps it as the double `hostTime` it arrives in, and only
+compares it with the last counted draw's; it never reaches a shader. **A resize must not
+clear the state across frames**: the state is last frame's bridges, kept in 0..1 of the
+lattice, and `--resize` checks it (the kept cut is dropped on a resize, and the repeat
+guard treats another size as a new frame).
 
 ---
 
 ## Would this hold on another rasteriser, at another raster?
 
 One line per check. Every check ran at 320×180 (lattice 180 rows, k = 1) and 1280×720
-(360 rows, k = 2) in `verify.sh`, and at 320×180 on Apple's software renderer; the
-geometry checks also at 1920×1080 (540 rows, k = 2) and 333×187 (odd, the last texel
-overhanging) by hand. None was fitted to a number this Mac printed.
+(360 rows, k = 2) in `verify.sh`, and at 320×180 on Apple's software renderer, except
+`--redraw` and `--still`, which verify.sh leaves out there: they check the plugin's own
+bookkeeping (the host's time, the cut's key), which no rasteriser changes, and take about
+10 and 5–13 minutes on it (the nested rings at the defaults are 1.5 s a frame). They pass
+there by hand, 10/10 and 12/12, to 2⁻²⁰; run them after touching the shaders. The geometry
+checks also ran at 1920×1080 (540 rows, k = 2) and 333×187 (odd, the last texel
+overhanging) by hand (v0.1.0). None was fitted to a number this Mac printed.
 
 | check | what it measures | tolerance and where it comes from | raster dependence |
 | --- | --- | --- | --- |
@@ -231,6 +317,11 @@ overhanging) by hand. None was fitted to a number this Mac printed.
 | `--stability` | every frame's bridges against the first frame's translated, a whole texel a frame | **exactly equal** | a total order on cells breaks every tie, and the flood's is a total order too; the fixture stays clear of the frame's edge, where a jump flood's clipping is not translation-equivariant |
 | `--churn` | bridges from one frame to the next that are not the same bridge moved (midpoints and lengths within 1.5 texels once the pan is taken out) | kept < not kept, and not kept > 0 (the fixture has near-ties); every tenth frame each bridge ≤ the brute-force shortest + 1 texel fresh, + 2 kept (the keep slack is 1). 1.5 texels: a kept bridge re-snaps each end by at most a cell, plus 0.2 px of pan | measured, not asserted, on the churn itself |
 | `--resize` | which side a tie is broken to: fresh, kept, and kept across a resize to a raster whose lattice is 1× or 2× the first | **exact** sides | the fixture is in base cells of 1/180 of the lattice's height, so the tie is exact on both lattices |
+| `--redraw` (v0.1.1, 10) | 40 frames of a 0.2 px/frame pan, each drawn three times at its host time (seconds from 0, and ms from 88,113.55 s as Arena 7.29 sends), against the same pan drawn once; counted draws and cuts; twelve draws an instant (a stopped clock); a draw at another size at the same time. The letters on one layer and the nested rings at the defaults | pictures **exactly equal** on a GPU, to `pictureTolerance()` (2⁻²⁰) on the software renderer; 40 counted draws and 40 cuts for 120 draws; 1 + 3 counted draws for twelve; the other size a frame of its own. And the bridges must move during the pan (they did on 39 frames), or the comparison proves nothing | none: the guard is on host time and the frame's size, not pixels |
+| `--still` (v0.1.1, 12) | a still bench scene (defaults) and letters (one layer), 30 frames, against every frame cut afresh (`SetReuseForTest( false )`); cuts in the first 10 frames; cuts while Pressure, Lift, Drips, Distance, Palette, Wall and Mix move one a frame; Threshold and Bridge Width moved; a clip moving a pixel every fifth frame | pictures and bridges **exactly equal** (2⁻²⁰ on the software renderer); 1–3 cuts in 10 frames (measured 2); 0 cuts for the paint controls; ≥ 1 for each cut control; a cut on every frame that moved, none missed | none: the key is the tone bit for bit and the controls |
+| `--glstate` (v0.1.1, 26) | every item the passes touch set to none of its defaults before each ProcessOpenGL (what a host keeps bound; what would change a pass; pixel buffers and row lengths; all at once), on the defaults panned, From Clip over the clip at Mix 0.5, and the defaults drawn twice an instant, four frames each; then InitGL and DeInitGL with all of it at once | every item **exactly** as it was set, after every call; the picture **exactly** a clean context's (2⁻²⁰ on the software renderer); no frame fails | state restoration is API, not raster; the picture is compared at the raster given |
+| `--construct` (v0.1.1, 3, no GL) | 50 constructions, the process's first timed; the log folder after them; the log after InitGL, in a folder with a quote in its name unless `STENCIL_LOG_DIR` is set | first under 1 ms (a shell's fork and exec is milliseconds, the parameter table microseconds); no folder made by a constructor; the log there after InitGL, saying the plugin loaded | none; must be the first `Stencil` in its process, so it runs alone |
+| verify.sh `repeat` (v0.1.1) | 160×90 rings nested three deep, panned 0.37 px a frame, 30 frames through `--pipe` at `--repeat 1`, `--repeat 3` and `--repeat 3 --millis` | **the same bytes**; and the last two frames must differ | the fleet's frame contract, at one small raster |
 | `--exact` (no GL) | the reference EDT against brute force on 40 random masks | **exact** | none |
 | `--cutter` (no GL) | `Bridge.cpp` with a brute-force flood on 30 random grids (noise, rings in rings) | **exact**: 0 floating, every bridge the shortest to 1e-9, passes within the bound, union-find the same partition as flood fill | none |
 | `--band` (no GL) | 2000 random bands: 4-connected, both ends, vertical cross-sections | **exact** | none |
@@ -329,7 +420,13 @@ bridged at all.)
   half at the tip. Stepping them over frames would need state and a clock; not done.
 - **The walls** are procedural in frame heights with integer-hash value noise: brick in
   stretcher bond, concrete with pits, a plain off-white.
-- **No clock**: `SetTimeSupported( false )`.
+- **The host's time only to tell a repeat** (v0.1.1; v0.1.0 had `SetTimeSupported(
+  false )`): `SetTimeSupported( true )`, the fleet's `kRepeatSeconds` 0.0005 and
+  `kMaxRepeats` 8, judged on the time in whatever unit it comes. Nothing moves with it; the
+  drips stay static.
+- **The cut is kept while nothing it reads has changed** (v0.1.1): the tone bit for bit,
+  the `CutKey`, and a settled last cut. Paint controls (Distance, Pressure, Lift, Drips,
+  Palette, Layer Colours, Wall, Mix) are not in the key; Smooth is, through the tone.
 - **Test hooks live in the shipped plugin** (the `Perturb` bits, `...ForTest`), inert.
 - **`StoatworksAbout.h`, `StoatworksAboutLinks.h`, `StoatworksAboutParams.h` and
   `ATTRIBUTIONS.md` are provisional hand copies**, adapted from toolpath's, with
@@ -401,12 +498,55 @@ otherwise.
   0.13 ms at 640×360, 0.27 at 960×540; the later passes flood 0.24 of a grid. The first
   cutter was 33 ms at 1080p (the trap above).
 
+### Added for v0.1.1 (2026-11-29, same machine, macOS 26.4.1)
+
+`tools/verify.sh` green against a fresh universal build of v0.1.1 (`103bc45`), the oxbow
+step and the "Arena presets" step included; the plist and `StoatworksAbout.h` read 0.1.1.
+
+- **Redraw.** 10/10 at 320×180 and at 720p: each frame of the pan drawn three times, in
+  seconds and in ms, 0 of 40 frames differ from drawn once (the bridges moved on 39); 40
+  counted draws and 40 cuts for 120 draws; a stopped clock 160 counted draws for 40
+  frames; another size a frame of its own. v0.1.0: 7/10, 37 of 40 frames differing on the
+  nested rings at 320×180 (35 at 720p), 120 cuts.
+- **Still.** 12/12: cut 2 times in the first 10 frames on the bench scene and the letters;
+  0 cuts as the seven paint controls move (v0.1.0: 10); Threshold 3 and 2 cuts, Bridge
+  Width 1; moving a pixel every fifth frame, cut 13 and 12 times in 30 frames, on every
+  frame it moved; 0 frames and 0 bridges differ from cutting afresh. v0.1.0: 6/12.
+- **GL state.** 26/26 at both rasters and on the software renderer: 0 items changed after
+  any draw, InitGL or DeInitGL, 0 of 230,400 values different from a clean context at
+  320×180. v0.1.0: 16/26, every value different with the host's blend, depth, scissor and
+  cull on, every frame failed with its pixel buffers bound, and InitGL left the vertex
+  array and array buffer at 0.
+- **Construct.** The first constructor 10–22 µs (13–14 µs in verify.sh's runs), with a
+  quoted log folder and a plain one; no folder made; the log written after InitGL. v0.1.0:
+  3.2–5.1 ms, and under the quoted folder a shell syntax error and no log.
+- **Repeat.** 30 frames of panned rings through `--pipe`: 0 differ at `--repeat 3` and at
+  `--repeat 3 --millis` from `--repeat 1`, and the last two frames differ. v0.1.0: 9 of 30.
+- **On the software renderer by hand**: `--redraw` 10/10 and `--still` 12/12, to 2⁻²⁰ (an
+  instant on the nested rings at the defaults is about 1.5 s there).
+- **Render cost** (`--bench`, verify.sh's final run, a shared GPU): cut afresh 7.7 ms at
+  720p and 12.9 at 1080p (floods 2.7 / 4.2, cutter 2.1 / 4.3); 2 draws 8.0 / 13.5; a still
+  0.66 / 1.8. The run before read 12.5, 12.7 and 1.1 at 1080p, and the fix's own 12.6,
+  14.3 and 1.1. The new bench on v0.1.0's code at 1080p, on a busy machine: 39 ms for 2
+  draws and 19 for a still, where two cuts and one (about 25 and 12.6) were expected.
+  Cutting afresh costs the same in both versions.
+- **Arena presets.** verify.sh's "Arena presets" step: the compiled-in XML is what
+  `presets/arena.json` says.
+- **In Arena 7.29 on macOS**, through its REST API: the plugin loaded, all six presets are
+  listed and each recalls exactly (`arena_presets.py check`), and each was drawn there as a
+  still on a test picture for a contact sheet (`arena_presets.py shots`). None was checked
+  moving.
+
 ### Assumed, or not done
 
-- ☠️ **Never loaded into Resolume on macOS.** Everything was compiled, rendered and
+- ☠️ **In Resolume, only driven through REST on macOS, and through the Windows gate's
+  still.** On macOS, v0.1.1's presets were checked in Arena 7.29 (above); the repeat guard,
+  the kept cut, `HostGLState` and the quiet constructor are proven by the harness against
+  what Arena does, not watched in Arena. Everything else was compiled, rendered and
   measured offline against the real plugin class in a headless CGL context, plus an `oxbow`
-  load. **On Windows** (release, 2026-09-25): MSVC compiled it first time in CI, and the DLL
-  release.yml built passes the fleet's Arena gate on win-lab (Arena 7.27.1, Mesa llvmpipe):
+  load. v0.1.1 on Windows: WINDOWS_PENDING. **On Windows** (v0.1.0's release, 2026-09-25):
+  MSVC compiled it first time in CI, and the DLL release.yml built passes the fleet's
+  Arena gate on win-lab (Arena 7.27.1, Mesa llvmpipe):
   9/9, all 20 controls as declared, all 15 controls live over a noise floor of 0 — Bridge
   Width and Min Island only just (0.25, 0.30 levels on the gate's thumbnail), Drips and Lift
   1.3, the rest 5.8–76. One run; the gate's carrier is a still.
@@ -416,15 +556,21 @@ otherwise.
   layers or islands. Whether Resolume leaves that much is unmeasured. The release
   re-measured it (README Status): on the demo clips at 1080p about 9–22 ms at the defaults,
   5–12 ms with one layer. **Two layers stay the default** because at one layer every
-  palette sprays its near-black darkest can, so Palette would be nearly inert.
+  palette sprays its near-black darkest can, so Palette would be nearly inert. From v0.1.1
+  a still and a repeat draw no longer pay for a cut, but a moving clip still cuts every
+  frame, and nothing has been timed inside Resolume.
+- **CI runs a fixed list.** `.github/workflows/ci.yml` names its checks; `--redraw`,
+  `--still`, `--glstate`, `--construct` and verify.sh's `construct` and `repeat` steps are
+  not in it. They run in verify.sh only.
 - **The jump flood has no proven bound**; the spec's 1-texel allowance was never needed,
   but it is an allowance, not a derivation.
 - **Lift, drips, the walls and the palettes** are chosen to look right, not measured
   against anything.
 - **At k = 3** (1081–1620-row compositions) the output's bilinear weights are thirds, not
   covered by the `--overspray` or `--islands` arguments above, and never run.
-- **No OpenFX port, no factory presets.** The About headers and ATTRIBUTIONS are generated
-  since the release registered the project.
+- **No OpenFX port, and no Preset control.** v0.1.1 adds six Arena-native presets in
+  Resolume's own menu (see *Arena-native presets*). The About headers and ATTRIBUTIONS are
+  generated since the release registered the project.
 
 ---
 
@@ -496,7 +642,12 @@ bridges (nearest the old end within 2 cells, ≤ 1 cell over the shortest, cut f
 flood's box after the first pass, the band with its |nₓ| + |n_y| floor. `demo/controls.js`
 is Controls.cpp (in `Math.fround` steps, as the C++ is float; `powf` is `Math.pow` rounded
 once, which may differ in the last bit), Palette.cpp's `Ink` and Spray.cpp. The frame
-sequence in `plugin.js` is `Stencil::ProcessOpenGL`'s. Not ported: the `Perturb` hooks.
+sequence in `plugin.js` is `Stencil::ProcessOpenGL`'s as of v0.1.0. Not ported: the
+`Perturb` hooks; nor v0.1.1's repeat guard and kept cut, so the page cuts on every frame it
+draws; nor the Arena presets (Resolume's menu, not a control; the page keeps its own). The
+page's notes still say the plugin "reads no time", and a comment at the top of `plugin.js`
+says `SetTimeSupported false`: true of v0.1.0, and since v0.1.1 it reads the host's time
+only to tell a repeat.
 
 **What was measured, once, on this M4 Max (2026-09-25).**
 - **The cutter port against the C++, exact.** A scratch driver linked `Bridge.cpp` and node
@@ -522,6 +673,56 @@ sequence in `plugin.js` is `Stencil::ProcessOpenGL`'s. Not ported: the `Perturb`
 The clip list leads with *Lights on black*: bright discs on black are islands in paint, so
 the defaults show bridges at once; the geometry card's rings are thin enough that Min
 Island drops most of them.
+
+## Arena-native presets (v0.1.1)
+
+Six presets in Resolume's own preset menu, written by the fleet kit
+(`~/Projects/infrastructure/stoatworks-backend/resolume-presets/`). Every one sets Layers,
+Smooth, Bridge Width, Min Island, Distance, Pressure, Lift, Drips, Palette, Layer Colours
+and Wall. Ledger keyed `SN01`.
+
+| preset | what it is (slider values in `arena.json`) |
+| --- | --- |
+| Street Brick | the defaults with Layers 3, Street, Brick |
+| Clean Cut | 1 layer, Mono, Plain; Distance 0.05 (0.1%), Pressure 0.42 (0.84, under kSaturation), Lift 0, Drips 0 |
+| Pop Poster | 4 layers, Pop, Plain; Smooth 0.5, Bridge Width 0.367 (0.3%), Min Island 0.4 (2%), Distance 0.1, Pressure 0.42, Lift 0.1, Drips 0. The dearest: four layers were 31–33 ms at 1080p on the bench scene (v0.1.0's release runs) |
+| Weathered Sepia | 2 layers, Sepia, Concrete; Smooth 0.5, Bridge Width 0.769 (1%), Min Island 0.4, Distance 0.4 (0.8%), Pressure 0.7 (1.4), Lift 0.8, Drips 0.7 |
+| On the Clip | 2 layers, From Clip on the Clip wall (Palette Mono, inert there); Pressure 0.42, Lift 0.2, Drips 0; the clip's alpha kept where no paint lands |
+| Cool Concrete | the defaults with Layers 3, Cool |
+
+- **There is no Preset control, so every preset is Arena-only and `presets/arena.json` is
+  written by hand.** Edit it, then run
+  `python3 ~/Projects/infrastructure/stoatworks-backend/resolume-presets/arena_presets.py build <worktree>`,
+  which writes `presets/arena/**.xml`. `cmake/ArenaPresets.cmake`
+  (`arena_presets_embed(stencil_core … SN01)`) compiles that in, so commit both: the build
+  needs nothing but CMake. verify.sh's "Arena presets" step runs the kit's
+  `build . --check` and fails if the XML is stale; it is skipped loudly when the kit is
+  missing (`ARENA_PRESETS_KIT` overrides the path).
+- **Choices are written by option NAME** ("Street", "From Clip", "Brick"), looked up in
+  `presets/arena-schema.json`'s stored values, never by position.
+- **`keep` (no preset touches them):** Threshold and Invert (they depend on the clip's
+  brightness: dark is paint, and a bright subject needs Invert), Mix and Arena's Opacity.
+  The About block is text and buttons: never carried.
+- **Interactions a preset author should know**: Drips do nothing unless Pressure is over
+  0.45 (0.9, `kSaturation`); Palette does nothing with Layer Colours on From Clip (bar a
+  layer whose band of tone is empty, which falls back to its can); with one layer every
+  palette is its near-black darkest can.
+- **Against a running Arena:** `arena_presets.py harvest <worktree>` re-reads the control
+  list into `presets/arena-schema.json` (15 controls, 3 choices; redo it when a control
+  changes); `check` and `shots` need Arena restarted on the new build, because it reads
+  the preset folder once, at startup.
+- **The install:** the constructor calls `installBundled` once per process, only inside
+  Arena or Avenue. It replaces only a preset it wrote and the user hasn't edited, and never
+  deletes one, so a renamed or dropped preset stays on users' disks: keep the names stable.
+  `STOATWORKS_ARENA_PRESETS=off` stops it. `source/ArenaPresets.{h,cpp}` and
+  `cmake/ArenaPresets.cmake` are vendored by the kit's `sync.sh`: fix the master, never
+  here.
+- Names are file names: Arena drops commas from a listed name, and the kit's `build`
+  refuses one.
+- In Arena 7.29 on macOS all six were listed, recalled exactly and drawn as stills on a
+  test picture, never watched moving.
+
+---
 
 ## Siblings
 
