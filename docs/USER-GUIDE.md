@@ -40,7 +40,7 @@ on the Brick wall, rendered by the offline harness rather than captured from Res
 > floor of 0; Bridge Width and Min Island only just, at 0.25 and 0.30 levels, on the gate's small
 > thumbnail). That's 9 of the fleet Arena gate's 9 checks, in one run. The gate's picture is a
 > still, so it says nothing about how the bridges move, and software rendering says nothing about
-> a GPU or about speed. MSVC compiled it first time. v0.1.1 on Windows: WINDOWS_PENDING. Try it
+> a GPU or about speed. MSVC compiled it first time. v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none. Try it
 > on a spare layer before you put it in a show.
 >
 > This codebase was created with AI assistance, directed and reviewed by a human author.
@@ -430,7 +430,7 @@ gives Resolume's back afterwards.
   has watched it moving in Arena's window or timed it there. Everything numeric was compiled,
   rendered and measured offline against the real plugin class in a headless CGL context, plus an
   `oxbow` load, so the v0.1.1 fixes are proven by the harness, not in Resolume. v0.1.1 on
-  Windows: WINDOWS_PENDING.
+  Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - **Never seen on camera footage**, only on Resolume's bundled CG loops.
 - **Only ever run on an Apple M4 Max** on macOS, although the macOS build contains an Intel
   slice. On Windows, see the note at the top of this guide.

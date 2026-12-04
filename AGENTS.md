@@ -15,7 +15,7 @@ Windows `.dll`. MIT, at `github.com/stoatworks-labs/stencil`. **Released at v0.1
 **v0.1.1** adds six Arena-native presets (below) and the fixes under "Resolume's habits,
 found for v0.1.1" in the traps. On macOS Resolume has only driven it through its REST API
 (Arena 7.29: the presets listed, recalled and drawn as stills); on Windows v0.1.0 passes
-the fleet's Arena gate (below), and v0.1.1 on Windows: WINDOWS_PENDING.
+the fleet's Arena gate (below), and v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 
 Built 2026-09-25 in one session (tranche five; Allan picked the idea) from
 `specs/SPEC-stencil.md` with `BRIEF.md` and `BRIEF-ADDENDUM.md`: toolpath for the jump
@@ -544,7 +544,7 @@ step and the "Arena presets" step included; the plist and `StoatworksAbout.h` re
   the kept cut, `HostGLState` and the quiet constructor are proven by the harness against
   what Arena does, not watched in Arena. Everything else was compiled, rendered and
   measured offline against the real plugin class in a headless CGL context, plus an `oxbow`
-  load. v0.1.1 on Windows: WINDOWS_PENDING. **On Windows** (v0.1.0's release, 2026-09-25):
+  load. v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none. **On Windows** (v0.1.0's release, 2026-09-25):
   MSVC compiled it first time in CI, and the DLL release.yml built passes the fleet's
   Arena gate on win-lab (Arena 7.27.1, Mesa llvmpipe):
   9/9, all 20 controls as declared, all 15 controls live over a noise floor of 0 — Bridge

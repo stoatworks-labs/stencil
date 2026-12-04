@@ -13,7 +13,7 @@
 > stills on a test picture, never watched moving. On macOS it's also loaded by
 > [oxbow](https://github.com/stoatworks-labs/oxbow), which is a real FFGL host but isn't
 > Resolume. On Windows v0.1.0 loads and renders in Arena 7.27.1, on software rendering;
-> v0.1.1 on Windows: WINDOWS_PENDING. See [Status](#status).
+> v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none. See [Status](#status).
 
 Spray paint through a cut stencil, as an FFGL effect for [Resolume](https://resolume.com)
 Arena and Avenue. It cuts the clip into a proper stencil first, with bridges so the middle of
@@ -330,7 +330,7 @@ picture. Nobody has watched it moving in Arena's window.
 release.yml built loads, registers as `SW Stencil` / `SN01` / effect, all 20 host controls match
 the declaration, it renders, Arena's log stays clean, and all 14 valued controls plus Opacity
 move the picture: 9 of 9 of the fleet's Arena gate, one run. The gate's picture is a still, and
-software rendering says nothing about speed. v0.1.1 on Windows: WINDOWS_PENDING.
+software rendering says nothing about speed. v0.1.1 on Windows: Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 
 ### Not done
 

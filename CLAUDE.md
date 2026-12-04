@@ -155,7 +155,7 @@ footprint or any check's tolerance.
   (`shots`), never checked moving. Everything numeric is measured offline on macOS, plus an
   `oxbow` load. On Windows v0.1.0 passes the fleet's Arena gate (Arena 7.27.1, llvmpipe):
   9/9, all 15 controls live (`plugin-bench/arena/expect/stencil.json`). v0.1.1 on Windows:
-  WINDOWS_PENDING.
+  Arena 7.27.1 on win-lab (Mesa llvmpipe) loaded it with every control as declared and listed and recalled all 6 presets exactly; the gate passed 9 checks and failed none.
 - CI (`.github/workflows/ci.yml`) runs a fixed list of checks: `--redraw`, `--still`,
   `--glstate`, `--construct` and the `repeat` step are not in it, only in verify.sh.
 - No OpenFX port, no Preset control (the six presets are Arena-only). The user guide is
