@@ -29,15 +29,15 @@ the Brick wall.</sub>
 
 ## Download
 
-**[v0.1.0](https://github.com/stoatworks-labs/stencil/releases/tag/v0.1.0)** — prebuilt for macOS and Windows. Pick your platform:
+**[v0.1.1](https://github.com/stoatworks-labs/stencil/releases/tag/v0.1.1)** — prebuilt for macOS and Windows. Pick your platform:
 
 <details>
 <summary><b>macOS</b> — Universal (Apple Silicon + Intel)</summary>
 
 | Build | Download | Size |
 | --- | --- | --- |
-| Universal (Apple Silicon + Intel) · .dmg disk image | [`stencil-0.1.0-macos-universal.dmg`](https://github.com/stoatworks-labs/stencil/releases/download/v0.1.0/stencil-0.1.0-macos-universal.dmg) | 270 KB |
-| Universal (Apple Silicon + Intel) · .zip archive | [`stencil-macos-universal.zip`](https://github.com/stoatworks-labs/stencil/releases/latest/download/stencil-macos-universal.zip) | 228 KB |
+| Universal (Apple Silicon + Intel) · .dmg disk image | [`stencil-0.1.1-macos-universal.dmg`](https://github.com/stoatworks-labs/stencil/releases/download/v0.1.1/stencil-0.1.1-macos-universal.dmg) | 312 KB |
+| Universal (Apple Silicon + Intel) · .zip archive | [`stencil-macos-universal.zip`](https://github.com/stoatworks-labs/stencil/releases/latest/download/stencil-macos-universal.zip) | 263 KB |
 
 </details>
 
@@ -46,8 +46,8 @@ the Brick wall.</sub>
 
 | Build | Download | Size |
 | --- | --- | --- |
-| x64 · .exe installer | [`stencil-0.1.0-windows-x86_64-setup.exe`](https://github.com/stoatworks-labs/stencil/releases/download/v0.1.0/stencil-0.1.0-windows-x86_64-setup.exe) | 238 KB |
-| x64 · .zip archive | [`stencil-windows-x86_64.zip`](https://github.com/stoatworks-labs/stencil/releases/latest/download/stencil-windows-x86_64.zip) | 132 KB |
+| x64 · .exe installer | [`stencil-0.1.1-windows-x86_64-setup.exe`](https://github.com/stoatworks-labs/stencil/releases/download/v0.1.1/stencil-0.1.1-windows-x86_64-setup.exe) | 284 KB |
+| x64 · .zip archive | [`stencil-windows-x86_64.zip`](https://github.com/stoatworks-labs/stencil/releases/latest/download/stencil-windows-x86_64.zip) | 159 KB |
 
 </details>
 
